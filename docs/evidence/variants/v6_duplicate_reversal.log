@@ -1,0 +1,133 @@
+# Real verifier run captured from Docker Compose (evidence extract)
+command: powershell -File scripts/run_target.ps1 -BasePatch reference/solution.patch -Patch variants/v6_duplicate_reversal.patch
+working_dir: repository root (public checkout)
+raw_capture_time_local: 2026-12-29T00:52:00+08:00
+raw_capture: full Docker capture retained outside the public repository; this file is the verbatim pytest output extract
+container_web: Python 3.12 / Django 5.1.15 / gunicorn 23.0.0 sync workers / PostgreSQL 16-alpine
+note: Docker build and container-creation lines are omitted; pytest output below is verbatim from the raw capture.
+exit_code: 1
+
+.....................F.F...............F.....                            [100%]
+=================================== FAILURES ===================================
+___ test_cancel_occupied_claim_writes_release_once_and_repeat_is_idempotent ____
+
+dana = <support.ApiClient object at 0x74b32b679d30>
+mara = <support.ApiClient object at 0x74b32db9a570>
+make_batch = <function make_batch.<locals>._make at 0x74b32b5da980>
+
+    def test_cancel_occupied_claim_writes_release_once_and_repeat_is_idempotent(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=5000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="12.35", quantity=3, animal_name="Cancel 12.35x3")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+    
+        first = V.cancel_ok(dana, claim["id"])
+        assert first["status"] == "cancelled"
+        version_after_cancel = first["version"]
+    
+        entries = V.db_ledger(claim["id"])
+        assert len(entries) == 2, entries
+        assert Counter(e["kind"] for e in entries) == {"reserve": 1, "release": 1}
+        by_kind = {e["kind"]: V.cents_of(e["amount"]) for e in entries}
+        assert by_kind == {"reserve": -3705, "release": 3705}
+>       second = V.cancel_ok(dana, claim["id"])
+
+verifier/tests/test_money_ledger.py:168: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+client = <support.ApiClient object at 0x74b32b679d30>, claim_id = 44
+
+    def cancel_ok(client, claim_id):
+        response = cancel_claim(client, claim_id)
+>       assert response.status_code == 200, (
+            f"POST /api/claims/{claim_id}/cancel/ expected 200, got HTTP "
+            f"{response.status_code}: {response.text[:500]}"
+        )
+E       AssertionError: POST /api/claims/44/cancel/ expected 200, got HTTP 500: 
+E       <!doctype html>
+E       <html lang="en">
+E       <head>
+E         <title>Server Error (500)</title>
+E       </head>
+E       <body>
+E         <h1>Server Error (500)</h1><p></p>
+E       </body>
+E       </html>
+
+verifier/tests/support.py:288: AssertionError
+__________________ test_paid_cancel_conflict_changes_nothing ___________________
+
+dana = <support.ApiClient object at 0x74b32b679d30>
+mara = <support.ApiClient object at 0x74b32db9a570>
+make_batch = <function make_batch.<locals>._make at 0x74b32b5db420>
+
+    def test_paid_cancel_conflict_changes_nothing(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="0.010", quantity=1, animal_name="Paid cancel")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+        V.review_ok(mara, claim["id"], "approved", note="paid path")
+        V.pay_ok(mara, claim["id"])
+    
+        paid = V.get_claim_ok(mara, claim["id"])
+        assert paid["status"] == "paid"
+        paid_version = paid["version"]
+        entries_before = [
+            (e["id"], e["kind"], V.cents_of(e["amount"])) for e in V.db_ledger(claim["id"])
+        ]
+        assert [kind for _, kind, _ in entries_before] == ["reserve"]
+    
+        response = V.cancel_claim(dana, claim["id"])
+>       assert response.status_code == 409, (
+            f"paid cancel expected HTTP 409, got {response.status_code}: {response.text[:500]}"
+        )
+E       AssertionError: paid cancel expected HTTP 409, got 200: {"id": 46, "clinic": "willow-creek", "batch_id": 32, "batch_code": "VER-D029B37815354566BA23", "animal_name": "Paid cancel", "note": "", "quantity": 1, "unit_price": "0.010", "amount_cents": 1, "status": "cancelled", "version": 5, "review_note": "paid path", "created_at": "2026-12-28T16:51:21.644451+00:00", "updated_at": "2026-12-28T16:51:22.186511+00:00"}
+E       assert 200 == 409
+E        +  where 200 = <Response [200]>.status_code
+
+verifier/tests/test_money_ledger.py:210: AssertionError
+__ test_version_increments_on_valid_transitions_and_not_on_idempotent_actions __
+
+dana = <support.ApiClient object at 0x74b32b679d30>
+mara = <support.ApiClient object at 0x74b32db9a570>
+make_batch = <function make_batch.<locals>._make at 0x74b32b5db560>
+
+    def test_version_increments_on_valid_transitions_and_not_on_idempotent_actions(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+    
+        # create 1 -> submit 2 -> review 3 -> pay 4
+        paid_claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Version flow")
+        assert paid_claim["version"] == 1
+        assert V.db_claim(paid_claim["id"]).get("version") == 1
+        submitted = V.submit_ok(dana, paid_claim["id"])
+        assert submitted["version"] == 2
+        assert V.db_claim(paid_claim["id"]).get("version") == 2
+        approved = V.review_ok(mara, paid_claim["id"], "approved", 2, note="ok")
+        assert approved["version"] == 3
+        assert V.db_claim(paid_claim["id"]).get("version") == 3
+        paid = V.pay_ok(mara, paid_claim["id"], 3)
+        assert paid["version"] == 4
+        assert V.db_claim(paid_claim["id"]).get("version") == 4
+    
+        # create 1 -> draft cancel 2 -> duplicate cancel stays 2
+        draft_claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Version draft cancel")
+        cancelled = V.cancel_ok(dana, draft_claim["id"])
+        assert cancelled["version"] == 2
+        repeated = V.cancel_ok(dana, draft_claim["id"])
+>       assert repeated["version"] == 2
+E       assert 3 == 2
+
+verifier/tests/test_permissions_versions.py:401: AssertionError
+=============================== warnings summary ===============================
+verifier/tests/test_query_bounds.py::test_claims_list_paginates_and_uses_bounded_sql
+verifier/tests/test_query_bounds.py::test_batches_list_uses_bounded_sql_and_consistent_totals
+  /usr/local/lib/python3.12/site-packages/django/core/handlers/base.py:61: UserWarning: No directory at: /tmp/mendpaw-static/
+    mw_instance = middleware(adapted_handler)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED verifier/tests/test_money_ledger.py::test_cancel_occupied_claim_writes_release_once_and_repeat_is_idempotent
+FAILED verifier/tests/test_money_ledger.py::test_paid_cancel_conflict_changes_nothing
+FAILED verifier/tests/test_permissions_versions.py::test_version_increments_on_valid_transitions_and_not_on_idempotent_actions
+3 failed, 42 passed, 2 warnings in 92.86s (0:01:32)
+
+exit_code: 1
+

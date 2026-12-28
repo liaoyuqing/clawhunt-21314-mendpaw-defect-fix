@@ -1,0 +1,56 @@
+{% extends "claims/base.html" %}
+{% block title %}Clinic claims · MendPaw{% endblock %}
+{% block content %}
+<h1>Clinic claims</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<section class="panel">
+  <h2>New draft</h2>
+  <form method="post" action="{% url 'clinic-create' %}" class="grid-form">
+    {% csrf_token %}
+    <label for="animal_name">Animal</label>
+    <input id="animal_name" name="animal_name" maxlength="80" required>
+    <label for="batch_id">Batch</label>
+    <select id="batch_id" name="batch_id" required>
+      {% for batch in batches %}<option value="{{ batch.id }}">{{ batch.code }} · {{ batch.name }}</option>{% endfor %}
+    </select>
+    <label for="quantity">Quantity</label>
+    <input id="quantity" name="quantity" type="number" min="1" max="10" value="1" required>
+    <label for="unit_price">Unit price</label>
+    <input id="unit_price" name="unit_price" inputmode="decimal" value="15.000" required>
+    <label for="note">Note</label>
+    <input id="note" name="note" maxlength="2000">
+    <button type="submit">Create draft</button>
+  </form>
+</section>
+<section class="panel">
+  <h2>Your claims</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>ID</th><th>Animal</th><th>Batch</th><th>Qty</th><th>Unit price</th><th>Amount (cents)</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody>
+      {% for row in rows %}
+        <tr>
+          <td>{{ row.claim.id }}</td>
+          <td>{{ row.claim.animal_name }}</td>
+          <td>{{ row.claim.batch.code }}</td>
+          <td>{{ row.claim.quantity }}</td>
+          <td>{{ row.unit_price_text }}</td>
+          <td>{{ row.amount_cents }}</td>
+          <td><span class="badge" data-claim-status="{{ row.claim.id }}">{{ row.claim.status }}</span></td>
+          <td class="row-actions">
+            {% if row.claim.status == "draft" %}
+            <form method="post" action="{% url 'clinic-submit' row.claim.id %}" class="inline">{% csrf_token %}<button type="submit">Submit</button></form>
+            {% endif %}
+            {% if row.claim.status == "draft" or row.claim.status == "submitted" or row.claim.status == "approved" %}
+            <form method="post" action="{% url 'clinic-cancel' row.claim.id %}" class="inline">{% csrf_token %}<button type="submit" class="secondary">Cancel</button></form>
+            {% endif %}
+          </td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="8">No claims yet.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,1127 @@
+diff --git a/claims/api.py b/claims/api.py
+index d476876..50db812 100644
+--- a/claims/api.py
++++ b/claims/api.py
+@@ -1,13 +1,29 @@
+ import json
++from decimal import Decimal
+ from functools import wraps
+ 
++from django.db.models import DecimalField, OuterRef, Subquery, Sum, Value
++from django.db.models.functions import Coalesce
+ from django.http import JsonResponse
++from django.middleware.csrf import get_token
+ from django.views.decorators.csrf import ensure_csrf_cookie
+ from django.views.decorators.http import require_http_methods
+ 
+-from .models import Batch, Claim, LedgerEntry
++from .models import Batch, Claim, LedgerEntry, Profile
+ from .money import cents, format_price
+-from .services import ClaimFailure, cancel_claim, create_claim, pay_claim, review_claim, submit_claim, used_cents
++from .services import (
++    ACTIVE_STATUSES,
++    ClaimFailure,
++    cancel_claim,
++    create_claim,
++    pay_claim,
++    review_claim,
++    scoped_claims,
++    submit_claim,
++)
++
++DEFAULT_PAGE_SIZE = 20
++MAX_PAGE_SIZE = 50
+ 
+ 
+ def _json(data, status=200):
+@@ -28,12 +44,23 @@ def api_login_required(view):
+     def wrapped(request, *args, **kwargs):
+         if not request.user.is_authenticated:
+             return _json({"error": "authentication_required"}, status=401)
+-        if getattr(request.user, "profile", None) is None:
++        profile = (
++            Profile.objects.select_related("organization")
++            .filter(user_id=request.user.pk)
++            .first()
++        )
++        if profile is None:
+             return _json({"error": "forbidden"}, status=403)
++        request.claims_profile = profile
+         return view(request, *args, **kwargs)
++
+     return wrapped
+ 
+ 
++def _profile(request):
++    return request.claims_profile
++
++
+ def _read_json(request):
+     try:
+         data = json.loads(request.body.decode("utf-8") or "{}")
+@@ -44,6 +71,28 @@ def _read_json(request):
+     return data
+ 
+ 
++def _page_number(raw):
++    if raw in (None, ""):
++        return 1
++    try:
++        value = int(raw)
++    except (TypeError, ValueError):
++        return 1
++    return value if value >= 1 else 1
++
++
++def _page_size(raw):
++    if raw in (None, ""):
++        return DEFAULT_PAGE_SIZE
++    try:
++        value = int(raw)
++    except (TypeError, ValueError):
++        return DEFAULT_PAGE_SIZE
++    if 1 <= value <= MAX_PAGE_SIZE:
++        return value
++    return DEFAULT_PAGE_SIZE
++
++
+ def claim_json(claim):
+     return {
+         "id": claim.id,
+@@ -56,7 +105,7 @@ def claim_json(claim):
+         "unit_price": format_price(claim.unit_price),
+         "amount_cents": cents(claim.amount),
+         "status": claim.status,
+-        "version": getattr(claim, "version", 1),
++        "version": claim.version,
+         "review_note": claim.review_note,
+         "created_at": claim.created_at.isoformat(),
+         "updated_at": claim.updated_at.isoformat(),
+@@ -67,30 +116,36 @@ def claim_json(claim):
+ @ensure_csrf_cookie
+ @api_login_required
+ def api_me(request):
+-    profile = request.user.profile
++    profile = _profile(request)
+     return _json({
+         "username": request.user.username,
+         "role": profile.role,
+         "organization": profile.organization.slug,
+-        "csrf_token": request.META.get("CSRF_COOKIE", ""),
++        "csrf_token": get_token(request),
+     })
+ 
+ 
+ @require_http_methods(["GET", "POST"])
+ @api_login_required
+ def api_claims(request):
+-    profile = request.user.profile
++    profile = _profile(request)
+     if request.method == "GET":
+-        if profile.role == "reviewer":
+-            queryset = Claim.objects.all()
++        page = _page_number(request.GET.get("page"))
++        page_size = _page_size(request.GET.get("page_size"))
++        queryset = scoped_claims(profile)
++        count = queryset.count()
++        start = (page - 1) * page_size
++        if start >= count:
++            results = []
+         else:
+-            queryset = Claim.objects.filter(clinic=profile.organization)
+-        claims = list(queryset.order_by("id"))
+-        results = [claim_json(claim) for claim in claims]
++            results = [
++                claim_json(claim)
++                for claim in queryset[start:start + page_size]
++            ]
+         return _json({
+-            "count": len(results),
+-            "page": 1,
+-            "page_size": 20,
++            "count": count,
++            "page": page,
++            "page_size": page_size,
+             "results": results,
+         })
+ 
+@@ -107,9 +162,9 @@ def api_claims(request):
+ @require_http_methods(["GET"])
+ @api_login_required
+ def api_claim_detail(request, claim_id):
+-    try:
+-        claim = Claim.objects.get(pk=claim_id)
+-    except Claim.DoesNotExist:
++    profile = _profile(request)
++    claim = scoped_claims(profile).filter(pk=claim_id).first()
++    if claim is None:
+         return _json({"error": "not_found"}, status=404)
+     return _json(claim_json(claim))
+ 
+@@ -117,90 +172,80 @@ def api_claim_detail(request, claim_id):
+ @require_http_methods(["POST"])
+ @api_login_required
+ def api_claim_submit(request, claim_id):
+-    profile = request.user.profile
+-    if profile.role != "clinic":
+-        return _json({"error": "forbidden"}, status=403)
++    profile = _profile(request)
+     try:
+-        claim = Claim.objects.get(pk=claim_id)
+-    except Claim.DoesNotExist:
+-        return _json({"error": "not_found"}, status=404)
+-    if claim.status != "draft":
+-        return _json({"error": "invalid_transition", "current": claim_json(claim)}, status=409)
+-    try:
+-        claim = submit_claim(claim)
++        claim = submit_claim(claim_id, profile)
+     except ClaimFailure as exc:
+         return _failure(exc)
+-    claim = Claim.objects.select_related("clinic", "batch").get(pk=claim.pk)
+     return _json(claim_json(claim))
+ 
+ 
+ @require_http_methods(["POST"])
+ @api_login_required
+ def api_claim_cancel(request, claim_id):
+-    profile = request.user.profile
+-    if profile.role not in ("clinic", "reviewer"):
+-        return _json({"error": "forbidden"}, status=403)
++    profile = _profile(request)
+     try:
+-        claim = Claim.objects.get(pk=claim_id)
+-    except Claim.DoesNotExist:
+-        return _json({"error": "not_found"}, status=404)
+-    try:
+-        claim = cancel_claim(claim)
++        claim = cancel_claim(claim_id, profile)
+     except ClaimFailure as exc:
+         return _failure(exc)
+-    claim = Claim.objects.select_related("clinic", "batch").get(pk=claim.pk)
+     return _json(claim_json(claim))
+ 
+ 
+ @require_http_methods(["POST"])
+ @api_login_required
+ def api_claim_review(request, claim_id):
+-    profile = request.user.profile
++    profile = _profile(request)
+     if profile.role != "reviewer":
+         return _json({"error": "forbidden"}, status=403)
+-    try:
+-        claim = Claim.objects.get(pk=claim_id)
+-    except Claim.DoesNotExist:
+-        return _json({"error": "not_found"}, status=404)
+     try:
+         data = _read_json(request)
+         claim = review_claim(
+-            claim,
++            claim_id,
+             data.get("decision"),
+             data.get("note", ""),
+-            expected_version=data.get("version"),
++            data.get("version"),
++            profile,
+         )
+     except ClaimFailure as exc:
+         return _failure(exc)
+-    claim = Claim.objects.select_related("clinic", "batch").get(pk=claim.pk)
+     return _json(claim_json(claim))
+ 
+ 
+ @require_http_methods(["POST"])
+ @api_login_required
+ def api_claim_pay(request, claim_id):
+-    profile = request.user.profile
++    profile = _profile(request)
+     if profile.role != "reviewer":
+         return _json({"error": "forbidden"}, status=403)
+-    try:
+-        claim = Claim.objects.get(pk=claim_id)
+-    except Claim.DoesNotExist:
+-        return _json({"error": "not_found"}, status=404)
+     try:
+         data = _read_json(request)
+-        claim = pay_claim(claim, expected_version=data.get("version"))
++        claim = pay_claim(claim_id, data.get("version"), profile)
+     except ClaimFailure as exc:
+         return _failure(exc)
+-    claim = Claim.objects.select_related("clinic", "batch").get(pk=claim.pk)
+     return _json(claim_json(claim))
+ 
+ 
+ @require_http_methods(["GET"])
+ @api_login_required
+ def api_batches(request):
++    active_totals = (
++        Claim.objects.filter(batch_id=OuterRef("pk"), status__in=ACTIVE_STATUSES)
++        .order_by()
++        .values("batch_id")
++        .annotate(total=Sum("amount"))
++        .values("total")[:1]
++    )
++    used_amount = Coalesce(
++        Subquery(
++            active_totals,
++            output_field=DecimalField(max_digits=24, decimal_places=2),
++        ),
++        Value(Decimal("0.00")),
++        output_field=DecimalField(max_digits=24, decimal_places=2),
++    )
+     results = []
+-    for batch in Batch.objects.all().order_by("id"):
+-        used = used_cents(batch)
++    for batch in Batch.objects.annotate(used_amount=used_amount).order_by("id"):
++        used = cents(batch.used_amount or Decimal("0.00"))
+         results.append({
+             "id": batch.id,
+             "code": batch.code,
+@@ -216,7 +261,7 @@ def api_batches(request):
+ @require_http_methods(["GET"])
+ @api_login_required
+ def api_ledger(request):
+-    profile = request.user.profile
++    profile = _profile(request)
+     if profile.role != "reviewer":
+         return _json({"error": "forbidden"}, status=403)
+     entries = LedgerEntry.objects.all().order_by("id")
+diff --git a/claims/migrations/0002_decimal_money_version.py b/claims/migrations/0002_decimal_money_version.py
+new file mode 100644
+index 0000000..cf1298e
+--- /dev/null
++++ b/claims/migrations/0002_decimal_money_version.py
+@@ -0,0 +1,91 @@
++from decimal import Decimal, ROUND_HALF_UP
++
++from django.db import migrations, models
++
++
++def deduplicate_ledger(apps, schema_editor):
++    """Keep the oldest row per (claim, kind) before adding the unique constraint."""
++    LedgerEntry = apps.get_model("claims", "LedgerEntry")
++    db_alias = schema_editor.connection.alias
++    entries = list(
++        LedgerEntry.objects.using(db_alias)
++        .order_by("claim_id", "kind", "pk")
++    )
++    seen = set()
++    for entry in entries:
++        key = (entry.claim_id, entry.kind)
++        if key in seen:
++            # Older code appended a second release on repeated cancel.
++            entry.delete(using=db_alias)
++        else:
++            seen.add(key)
++
++
++def recompute_legacy_money(apps, schema_editor):
++    """Recalculate legacy float claims and their existing ledger rows."""
++    Claim = apps.get_model("claims", "Claim")
++    LedgerEntry = apps.get_model("claims", "LedgerEntry")
++    db_alias = schema_editor.connection.alias
++
++    for claim in Claim.objects.using(db_alias).order_by("pk"):
++        price = claim.unit_price
++        if not isinstance(price, Decimal):
++            price = Decimal(str(price))
++        amount = (price * Decimal(int(claim.quantity))).quantize(
++            Decimal("0.01"), rounding=ROUND_HALF_UP
++        )
++        claim.amount = amount
++        claim.version = 1
++        claim.save(using=db_alias, update_fields=["amount", "version"])
++
++        for entry in LedgerEntry.objects.using(db_alias).filter(claim_id=claim.pk):
++            if entry.kind == "reserve":
++                entry.amount = -amount
++            elif entry.kind == "release":
++                entry.amount = amount
++            else:
++                continue
++            entry.save(using=db_alias, update_fields=["amount"])
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ("claims", "0001_initial"),
++    ]
++
++    operations = [
++        migrations.AlterField(
++            model_name="claim",
++            name="unit_price",
++            field=models.DecimalField(decimal_places=3, max_digits=10),
++        ),
++        migrations.AlterField(
++            model_name="claim",
++            name="amount",
++            field=models.DecimalField(decimal_places=2, max_digits=12),
++        ),
++        migrations.AlterField(
++            model_name="ledgerentry",
++            name="amount",
++            field=models.DecimalField(decimal_places=2, max_digits=12),
++        ),
++        migrations.AddField(
++            model_name="claim",
++            name="version",
++            field=models.PositiveIntegerField(default=1),
++        ),
++        # Remove duplicate legacy rows while only child rows are deleted, then
++        # add the unique constraint before touching parent claims. Updating
++        # claims queues PostgreSQL's deferred FK triggers; a later ALTER TABLE
++        # on the ledger would then fail with "pending trigger events".
++        migrations.RunPython(deduplicate_ledger, migrations.RunPython.noop),
++        migrations.AddConstraint(
++            model_name="ledgerentry",
++            constraint=models.UniqueConstraint(
++                fields=("claim", "kind"),
++                name="claims_ledger_claim_kind_uniq",
++            ),
++        ),
++        migrations.RunPython(recompute_legacy_money, migrations.RunPython.noop),
++    ]
+diff --git a/claims/models.py b/claims/models.py
+index 69c655f..7495827 100644
+--- a/claims/models.py
++++ b/claims/models.py
+@@ -49,10 +49,11 @@ class Claim(models.Model):
+     animal_name = models.CharField(max_length=80)
+     note = models.TextField(blank=True, default="")
+     quantity = models.PositiveSmallIntegerField(default=1)
+-    unit_price = models.FloatField()
+-    amount = models.FloatField()
++    unit_price = models.DecimalField(max_digits=10, decimal_places=3)
++    amount = models.DecimalField(max_digits=12, decimal_places=2)
+     status = models.CharField(max_length=16, choices=STATUS_CHOICES, default="draft")
+     review_note = models.CharField(max_length=500, blank=True, default="")
++    version = models.PositiveIntegerField(default=1)
+     created_at = models.DateTimeField(auto_now_add=True)
+     updated_at = models.DateTimeField(auto_now=True)
+ 
+@@ -69,11 +70,17 @@ class LedgerEntry(models.Model):
+     claim = models.ForeignKey(Claim, on_delete=models.CASCADE, related_name="entries")
+     batch = models.ForeignKey(Batch, on_delete=models.PROTECT, related_name="ledger_entries")
+     kind = models.CharField(max_length=16, choices=KIND_CHOICES)
+-    amount = models.FloatField()
++    amount = models.DecimalField(max_digits=12, decimal_places=2)
+     created_at = models.DateTimeField(auto_now_add=True)
+ 
+     class Meta:
+         ordering = ["id"]
++        constraints = [
++            models.UniqueConstraint(
++                fields=["claim", "kind"],
++                name="claims_ledger_claim_kind_uniq",
++            ),
++        ]
+ 
+     def __str__(self):
+         return f"{self.kind} {self.amount} for claim {self.claim_id}"
+diff --git a/claims/money.py b/claims/money.py
+index 27627d1..f67cc6a 100644
+--- a/claims/money.py
++++ b/claims/money.py
+@@ -1,14 +1,34 @@
+-from decimal import Decimal, InvalidOperation
++from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
++
++
++CENT = Decimal("0.01")
++MILL = Decimal("0.001")
++HUNDRED = Decimal("100")
++MIN_UNIT_PRICE = Decimal("0.001")
++MAX_UNIT_PRICE = Decimal("1000.000")
++
++
++def _as_decimal(value, field):
++    if isinstance(value, Decimal):
++        return value
++    if value is None or isinstance(value, bool):
++        raise ValueError(f"{field} must be a decimal number")
++    try:
++        return Decimal(str(value))
++    except (InvalidOperation, ValueError, TypeError):
++        raise ValueError(f"{field} must be a decimal number")
+ 
+ 
+ def parse_unit_price(raw):
++    if raw is None or isinstance(raw, bool):
++        raise ValueError("unit_price must be a decimal number")
+     try:
+         value = Decimal(str(raw))
+-    except (InvalidOperation, ValueError, TypeError):
++    except (InvalidOperation, OverflowError, ValueError, TypeError):
+         raise ValueError("unit_price must be a decimal number")
+     if not value.is_finite():
+         raise ValueError("unit_price must be finite")
+-    if value < Decimal("0.001") or value > Decimal("1000.000"):
++    if value < MIN_UNIT_PRICE or value > MAX_UNIT_PRICE:
+         raise ValueError("unit_price must be between 0.001 and 1000.000")
+     if value.as_tuple().exponent < -3:
+         raise ValueError("unit_price supports at most three decimal places")
+@@ -16,13 +36,19 @@ def parse_unit_price(raw):
+ 
+ 
+ def compute_amount(unit_price, quantity):
+-    # Legacy defect: binary floating point multiplication, then banker's rounding.
+-    return round(float(unit_price) * int(quantity), 2)
++    price = _as_decimal(unit_price, "unit_price")
++    total = price * Decimal(int(quantity))
++    return total.quantize(CENT, rounding=ROUND_HALF_UP)
+ 
+ 
+ def cents(amount):
+-    return int(round(float(amount) * 100))
++    value = _as_decimal(amount, "amount")
++    # Both positive and negative half-cent values round away from zero. The
++    # persisted values already have two decimal places; this also keeps the
++    # helper safe for legacy callers that still pass a float-derived value.
++    return int((value * HUNDRED).to_integral_value(rounding=ROUND_HALF_UP))
+ 
+ 
+ def format_price(value):
+-    return f"{float(value):.3f}"
++    price = _as_decimal(value, "unit_price")
++    return f"{price.quantize(MILL, rounding=ROUND_HALF_UP):.3f}"
+diff --git a/claims/services.py b/claims/services.py
+index 9f4d2ca..0a12b9f 100644
+--- a/claims/services.py
++++ b/claims/services.py
+@@ -1,9 +1,19 @@
+-from django.db import transaction
++import random
++import time
++from decimal import Decimal
++
++from django.db import DatabaseError, connection, transaction
++from django.db.models import Sum
+ 
+ from .models import Batch, Claim, LedgerEntry
+ from .money import cents, compute_amount, parse_unit_price
+ 
+ ACTIVE_STATUSES = ("submitted", "approved", "paid")
++CANCELLABLE_STATUSES = ("draft", "submitted", "approved")
++REVIEW_DECISIONS = ("approved", "rejected")
++MAX_SERIALIZATION_ATTEMPTS = 10
++RETRYABLE_SQLSTATES = {"40001", "40P01"}
++LEDGER_UNIQUE_CONSTRAINT = "claims_ledger_claim_kind_uniq"
+ 
+ 
+ class ClaimFailure(Exception):
+@@ -15,12 +25,115 @@ class ClaimFailure(Exception):
+         super().__init__(error)
+ 
+ 
++def _sqlstate(exc):
++    seen = set()
++    current = exc
++    while current is not None and id(current) not in seen:
++        seen.add(id(current))
++        for attribute in ("sqlstate", "pgcode"):
++            code = getattr(current, attribute, None)
++            if code:
++                return str(code)
++        current = getattr(current, "__cause__", None)
++    return None
++
++
++def _is_retryable_database_error(exc):
++    code = _sqlstate(exc)
++    if code in RETRYABLE_SQLSTATES:
++        return True
++    if code != "23505":
++        return False
++    # A concurrent submit/cancel can race on the per-claim/kind ledger insert.
++    # Retry only the known ledger uniqueness constraint, not unrelated data
++    # integrity failures.
++    current = exc
++    seen = set()
++    while current is not None and id(current) not in seen:
++        seen.add(id(current))
++        diag = getattr(current, "diag", None)
++        if getattr(diag, "constraint_name", None) == LEDGER_UNIQUE_CONSTRAINT:
++            return True
++        current = getattr(current, "__cause__", None)
++    return False
++
++
++def _run_serializable(operation):
++    """Run an operation as one PostgreSQL SERIALIZABLE transaction.
++
++    The whole read/check/write unit is retried after 40001, deadlock, or a
++    ledger unique-constraint race. Every retry reloads all state, so callers
++    never reuse a claim or quota value read by an aborted attempt.
++
++    Django's TestCase wraps each test in an outer atomic block. In that context
++    changing transaction isolation (or recovering from a serialization abort)
++    is impossible, so the existing outer transaction is used as-is. Real HTTP
++    requests and concurrent tests do not have that outer block and therefore
++    get the true SERIALIZABLE path.
++    """
++    for attempt in range(1, MAX_SERIALIZATION_ATTEMPTS + 1):
++        owns_transaction = not connection.in_atomic_block
++        try:
++            with transaction.atomic():
++                if owns_transaction:
++                    with connection.cursor() as cursor:
++                        cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
++                return operation()
++        except ClaimFailure:
++            raise
++        except DatabaseError as exc:
++            if not _is_retryable_database_error(exc):
++                raise
++            if not owns_transaction:
++                raise ClaimFailure(
++                    "concurrency_conflict",
++                    503,
++                    detail="the transaction could not be retried inside an existing atomic block",
++                )
++            if attempt == MAX_SERIALIZATION_ATTEMPTS:
++                break
++            delay = random.uniform(
++                0.002,
++                min(0.08, 0.01 * (2 ** min(attempt - 1, 3))),
++            )
++            time.sleep(delay)
++    raise ClaimFailure(
++        "concurrency_conflict",
++        503,
++        detail="too many serialization retries; retry the request",
++    )
++
++
++def _load_claim(claim_id):
++    return (
++        Claim.objects.select_related("clinic", "batch")
++        .filter(pk=claim_id)
++        .first()
++    )
++
++
++def _version_matches(expected_version, claim):
++    return (
++        isinstance(expected_version, int)
++        and not isinstance(expected_version, bool)
++        and expected_version == claim.version
++    )
++
++
++def scoped_claims(profile):
++    """Return claims visible to a profile, with related rows loaded."""
++    queryset = Claim.objects.select_related("clinic", "batch").order_by("id")
++    if profile.role == "reviewer":
++        return queryset
++    return queryset.filter(clinic_id=profile.organization_id)
++
++
+ def used_cents(batch):
+-    total = 0
+-    amounts = Claim.objects.filter(batch=batch, status__in=ACTIVE_STATUSES).values_list("amount", flat=True)
+-    for amount in amounts:
+-        total += cents(amount)
+-    return total
++    total = (
++        Claim.objects.filter(batch_id=batch.pk, status__in=ACTIVE_STATUSES)
++        .aggregate(total=Sum("amount"))["total"]
++    )
++    return cents(total or Decimal("0.00"))
+ 
+ 
+ def create_claim(profile, data):
+@@ -55,7 +168,7 @@ def create_claim(profile, data):
+         raise ClaimFailure("invalid_request", 400, detail=str(exc))
+ 
+     amount = compute_amount(price, quantity)
+-    claim = Claim.objects.create(
++    return Claim.objects.create(
+         clinic=profile.organization,
+         batch=batch,
+         animal_name=animal_name,
+@@ -64,50 +177,127 @@ def create_claim(profile, data):
+         unit_price=price,
+         amount=amount,
+     )
+-    return claim
+ 
+ 
+-def submit_claim(claim):
+-    with transaction.atomic():
+-        batch = Batch.objects.get(pk=claim.batch_id)
++def submit_claim(claim_id, profile):
++    if profile.role != "clinic":
++        raise ClaimFailure("forbidden", 403)
++
++    def operation():
++        claim = _load_claim(claim_id)
++        if claim is None or claim.clinic_id != profile.organization_id:
++            raise ClaimFailure("not_found", 404)
++        if claim.status != "draft":
++            raise ClaimFailure("invalid_transition", 409, current=claim)
++
++        # Difference from the row-lock approach: this read and the later
++        # status/ledger writes share one SERIALIZABLE transaction. PostgreSQL
++        # SSI aborts one of two concurrent submissions whose insert changes the
++        # other's active-amount predicate, and the whole operation is retried.
+         amount_cents = cents(claim.amount)
+-        if used_cents(batch) + amount_cents > batch.quota_cents:
++        if used_cents(claim.batch) + amount_cents > claim.batch.quota_cents:
+             raise ClaimFailure("quota_exceeded", 409)
++
+         claim.status = "submitted"
+-        claim.save()
++        claim.version += 1
++        claim.save(update_fields=["status", "version", "updated_at"])
+         LedgerEntry.objects.create(
+             claim=claim,
+-            batch=batch,
++            batch_id=claim.batch_id,
+             kind="reserve",
+             amount=-claim.amount,
+         )
+-    return claim
++        return claim
+ 
++    return _run_serializable(operation)
+ 
+-def cancel_claim(claim):
+-    with transaction.atomic():
+-        if claim.status != "draft":
++
++def cancel_claim(claim_id, profile):
++    if profile.role not in ("clinic", "reviewer"):
++        raise ClaimFailure("forbidden", 403)
++
++    def operation():
++        claim = _load_claim(claim_id)
++        if claim is None:
++            raise ClaimFailure("not_found", 404)
++        if profile.role == "clinic" and claim.clinic_id != profile.organization_id:
++            raise ClaimFailure("not_found", 404)
++        if claim.status == "cancelled":
++            # Idempotent: no version bump and no second release entry.
++            return claim
++        if claim.status not in CANCELLABLE_STATUSES:
++            raise ClaimFailure("invalid_transition", 409, current=claim)
++
++        previous_status = claim.status
++        claim.status = "cancelled"
++        claim.version += 1
++        claim.save(update_fields=["status", "version", "updated_at"])
++        if previous_status in ACTIVE_STATUSES:
+             LedgerEntry.objects.create(
+                 claim=claim,
+-                batch=claim.batch,
++                batch_id=claim.batch_id,
+                 kind="release",
+                 amount=claim.amount,
+             )
+-        claim.status = "cancelled"
+-        claim.save()
+-    return claim
++        return claim
++
++    return _run_serializable(operation)
++
++
++def review_claim(claim_id, decision, note, expected_version, profile):
++    if profile.role != "reviewer":
++        raise ClaimFailure("forbidden", 403)
+ 
++    def operation():
++        claim = _load_claim(claim_id)
++        if claim is None:
++            raise ClaimFailure("not_found", 404)
++        if not _version_matches(expected_version, claim):
++            raise ClaimFailure("version_conflict", 409, current=claim)
++        if claim.status != "submitted" or decision not in REVIEW_DECISIONS:
++            raise ClaimFailure("invalid_transition", 409, current=claim)
++
++        normalized_note = "" if note is None else note
++        if not isinstance(normalized_note, str) or len(normalized_note) > 500:
++            raise ClaimFailure(
++                "invalid_request",
++                400,
++                current=claim,
++                detail="note must be a string of at most 500 characters",
++            )
++
++        claim.status = decision
++        claim.review_note = normalized_note
++        claim.version += 1
++        claim.save(update_fields=["status", "review_note", "version", "updated_at"])
++        if decision == "rejected":
++            LedgerEntry.objects.create(
++                claim=claim,
++                batch_id=claim.batch_id,
++                kind="release",
++                amount=claim.amount,
++            )
++        return claim
++
++    return _run_serializable(operation)
++
++
++def pay_claim(claim_id, expected_version, profile):
++    if profile.role != "reviewer":
++        raise ClaimFailure("forbidden", 403)
+ 
+-def review_claim(claim, decision, note, expected_version=None):
+-    if decision not in ("approved", "rejected"):
+-        raise ClaimFailure("invalid_transition", 409, current=claim)
+-    claim.status = decision
+-    claim.review_note = note or ""
+-    claim.save()
+-    return claim
++    def operation():
++        claim = _load_claim(claim_id)
++        if claim is None:
++            raise ClaimFailure("not_found", 404)
++        if not _version_matches(expected_version, claim):
++            raise ClaimFailure("version_conflict", 409, current=claim)
++        if claim.status != "approved":
++            raise ClaimFailure("invalid_transition", 409, current=claim)
+ 
++        claim.status = "paid"
++        claim.version += 1
++        claim.save(update_fields=["status", "version", "updated_at"])
++        return claim
+ 
+-def pay_claim(claim, expected_version=None):
+-    claim.status = "paid"
+-    claim.save()
+-    return claim
++    return _run_serializable(operation)
+diff --git a/claims/static/claims/style.css b/claims/static/claims/style.css
+index af019e9..53b06c1 100644
+--- a/claims/static/claims/style.css
++++ b/claims/static/claims/style.css
+@@ -92,10 +92,30 @@ th { color: #4b5563; font-size: 0.8rem; text-transform: uppercase; letter-spacin
+   overflow-wrap: anywhere;
+ }
+ .notice strong { display: block; margin-bottom: 4px; }
++.conflict-view { max-width: 860px; margin: 0 auto; }
++.conflict-panel {
++  border: 1px solid #fca5a5;
++  border-left: 6px solid #b91c1c;
++  border-radius: 10px;
++  padding: 12px 14px;
++  margin-bottom: 14px;
++  background: #fff1f2;
++  color: #7f1d1d;
++  overflow-wrap: anywhere;
++}
++.conflict-panel strong { display: block; margin-bottom: 2px; }
++.conflict-panel p { margin: 0; }
++.conflict-meta { color: #6b7280; font-size: 0.85rem; margin: 10px 0 0; overflow-wrap: anywhere; }
++.conflict-card .review-form { margin-top: 6px; }
++.back-link { margin: 0 0 12px; }
++.back-link a { color: #14532d; font-weight: 600; }
+ @media (max-width: 620px) {
+   .page { padding: 12px; }
+   .topbar { padding: 10px 12px; }
+   .grid-form { grid-template-columns: 1fr; }
+   .panel, .card { padding: 12px; }
+   .actions button { flex: 1 1 auto; }
++  .conflict-view h1 { font-size: 1.35rem; margin-bottom: 10px; }
++  .conflict-panel { padding: 10px 12px; margin-bottom: 10px; }
++  .conflict-card .review-form label { margin-top: 6px; }
+ }
+diff --git a/claims/templates/claims/_review_form.html b/claims/templates/claims/_review_form.html
+new file mode 100644
+index 0000000..28c1e36
+--- /dev/null
++++ b/claims/templates/claims/_review_form.html
+@@ -0,0 +1,11 @@
++<form method="post" action="{% url 'review-submit' claim.id %}" class="review-form">
++  {% csrf_token %}
++  <input type="hidden" name="version" value="{{ claim.version }}">
++  <label for="review-note-{{ claim.id }}">Review note</label>
++  <textarea id="review-note-{{ claim.id }}" name="note" maxlength="500" rows="3"{% if autofocus %} autofocus{% endif %}>
++{{ note }}</textarea>
++  <div class="actions">
++    <button type="submit" name="decision" value="approved">Approve</button>
++    <button type="submit" name="decision" value="rejected" class="secondary">Reject</button>
++  </div>
++</form>
+diff --git a/claims/templates/claims/review_conflict.html b/claims/templates/claims/review_conflict.html
+new file mode 100644
+index 0000000..3e89732
+--- /dev/null
++++ b/claims/templates/claims/review_conflict.html
+@@ -0,0 +1,40 @@
++{% extends "claims/base.html" %}
++{% block title %}审核冲突 · MendPaw{% endblock %}
++{% block content %}
++<section class="conflict-view">
++  <h1>审核冲突</h1>
++  <div class="conflict-panel" data-conflict-notice role="alert" aria-live="assertive">
++    <strong>审核冲突：这张核销单已被其他人更新。</strong>
++    <p>你的审核结果和意见尚未保存。请核对最新状态后，手动重新提交。</p>
++  </div>
++  <article class="card conflict-card" data-conflict-claim="{{ claim.id }}">
++    <header class="card-head">
++      <h2>#{{ claim.id }} · {{ claim.animal_name }}</h2>
++      <span class="badge" data-claim-status="{{ claim.id }}">{{ claim.status }}</span>
++    </header>
++    <p class="conflict-meta">{{ claim.clinic.slug }} · {{ claim.batch.code }} · {{ amount_cents }} cents · v{{ claim.version }}</p>
++    {% include "claims/_review_form.html" with claim=claim note=note_value autofocus=True %}
++  </article>
++  <p class="back-link"><a href="{% url 'review-home' %}">Back to review queue</a></p>
++</section>
++<script>
++(function () {
++  var field = document.getElementById("review-note-{{ claim.id|escapejs }}");
++  if (!field) {
++    return;
++  }
++  function focusNote() {
++    field.focus();
++    if (typeof field.setSelectionRange === "function") {
++      var end = field.value.length;
++      field.setSelectionRange(end, end);
++    }
++  }
++  if (document.readyState === "loading") {
++    document.addEventListener("DOMContentLoaded", focusNote, { once: true });
++  } else {
++    focusNote();
++  }
++})();
++</script>
++{% endblock %}
+diff --git a/claims/templates/claims/review_home.html b/claims/templates/claims/review_home.html
+index c1b6bae..18f61a0 100644
+--- a/claims/templates/claims/review_home.html
++++ b/claims/templates/claims/review_home.html
+@@ -16,15 +16,7 @@
+     <div><dt>Unit price</dt><dd>{{ claim.unit_price }}</dd></div>
+     <div><dt>Amount (cents)</dt><dd>{{ claim.amount }}</dd></div>
+   </dl>
+-  <form method="post" action="{% url 'review-submit' claim.id %}" class="review-form">
+-    {% csrf_token %}
+-    <label for="review-note-{{ claim.id }}">Review note</label>
+-    <textarea id="review-note-{{ claim.id }}" name="note" maxlength="500" rows="3">{{ claim.review_note }}</textarea>
+-    <div class="actions">
+-      <button type="submit" name="decision" value="approved">Approve</button>
+-      <button type="submit" name="decision" value="rejected" class="secondary">Reject</button>
+-    </div>
+-  </form>
++  {% include "claims/_review_form.html" with claim=claim note=claim.review_note %}
+ </article>
+ {% empty %}
+ <p class="muted">Nothing is waiting for review.</p>
+diff --git a/claims/views.py b/claims/views.py
+index d880a42..135f74f 100644
+--- a/claims/views.py
++++ b/claims/views.py
+@@ -1,19 +1,44 @@
+ import csv
+ 
+ from django.contrib.auth.decorators import login_required
+-from django.http import Http404, HttpResponse
++from django.http import Http404, HttpResponse, HttpResponseRedirect
+ from django.shortcuts import get_object_or_404, redirect, render
++from django.urls import reverse
+ from django.views.decorators.http import require_POST
+ 
+ from .models import Batch, Claim
+ from .money import cents, format_price
+-from .services import ClaimFailure, cancel_claim, create_claim, review_claim, submit_claim
++from .services import (
++    ClaimFailure,
++    cancel_claim,
++    create_claim,
++    review_claim,
++    scoped_claims,
++    submit_claim,
++)
+ 
+ 
+ def _profile_or_redirect(request):
+     return request.user.profile
+ 
+ 
++def _see_other(route_name):
++    response = HttpResponseRedirect(reverse(route_name))
++    response.status_code = 303
++    return response
++
++
++def _clinic_rows(claims):
++    return [
++        {
++            "claim": claim,
++            "amount_cents": cents(claim.amount),
++            "unit_price_text": format_price(claim.unit_price),
++        }
++        for claim in claims
++    ]
++
++
+ @login_required
+ def home_redirect(request):
+     if request.user.profile.role == "reviewer":
+@@ -30,16 +55,8 @@ def clinic_home(request):
+     if request.method == "POST":
+         return redirect("clinic-home")
+     claims = Claim.objects.filter(clinic=profile.organization).select_related("batch").order_by("-id")
+-    rows = [
+-        {
+-            "claim": claim,
+-            "amount_cents": cents(claim.amount),
+-            "unit_price_text": format_price(claim.unit_price),
+-        }
+-        for claim in claims
+-    ]
+     return render(request, "claims/clinic_home.html", {
+-        "rows": rows,
++        "rows": _clinic_rows(claims),
+         "batches": Batch.objects.filter(is_active=True).order_by("id"),
+         "error": error,
+     })
+@@ -69,12 +86,8 @@ def clinic_create(request):
+         create_claim(profile, payload)
+     except ClaimFailure as exc:
+         claims = Claim.objects.filter(clinic=profile.organization).select_related("batch").order_by("-id")
+-        rows = [
+-            {"claim": claim, "amount_cents": cents(claim.amount), "unit_price_text": format_price(claim.unit_price)}
+-            for claim in claims
+-        ]
+         return render(request, "claims/clinic_home.html", {
+-            "rows": rows,
++            "rows": _clinic_rows(claims),
+             "batches": Batch.objects.filter(is_active=True).order_by("id"),
+             "error": exc.detail or exc.error,
+         }, status=exc.status)
+@@ -87,11 +100,15 @@ def clinic_submit(request, claim_id):
+     profile = request.user.profile
+     if profile.role != "clinic":
+         return redirect("review-home")
+-    claim = get_object_or_404(Claim, pk=claim_id, clinic=profile.organization)
+     try:
+-        submit_claim(claim)
+-    except ClaimFailure:
+-        pass
++        submit_claim(claim_id, profile)
++    except ClaimFailure as exc:
++        if exc.status == 404:
++            raise Http404("claim not found")
++        if exc.status == 403:
++            return HttpResponse(status=403)
++        # The page keeps its legacy redirect behavior on quota/transition
++        # failures; the API returns the detailed 409 JSON.
+     return redirect("clinic-home")
+ 
+ 
+@@ -100,15 +117,14 @@ def clinic_submit(request, claim_id):
+ def clinic_cancel(request, claim_id):
+     profile = request.user.profile
+     try:
+-        claim = Claim.objects.get(pk=claim_id)
+-    except Claim.DoesNotExist:
+-        raise Http404("claim not found")
+-    if profile.role == "clinic" and claim.clinic_id != profile.organization_id:
+-        raise Http404("claim not found")
+-    try:
+-        cancel_claim(claim)
+-    except ClaimFailure:
+-        pass
++        cancel_claim(claim_id, profile)
++    except ClaimFailure as exc:
++        if exc.status == 404:
++            raise Http404("claim not found")
++        if exc.status == 403:
++            return HttpResponse(status=403)
++        # Invalid transitions (for example cancel-after-pay) leave the row
++        # untouched and return to the caller's home page, as before.
+     return redirect("review-home" if profile.role == "reviewer" else "clinic-home")
+ 
+ 
+@@ -117,39 +133,71 @@ def review_home(request):
+     profile = request.user.profile
+     if profile.role != "reviewer":
+         return redirect("clinic-home")
+-    claims = Claim.objects.filter(status__in=["submitted", "approved"]).select_related("clinic", "batch").order_by("id")
++    claims = (
++        Claim.objects.filter(status__in=["submitted", "approved"])
++        .select_related("clinic", "batch")
++        .order_by("id")
++    )
+     return render(request, "claims/review_home.html", {"claims": claims})
+ 
+ 
++def _load_claim_for_page(claim_id):
++    return get_object_or_404(
++        Claim.objects.select_related("clinic", "batch"),
++        pk=claim_id,
++    )
++
++
+ @login_required
+ @require_POST
+ def review_submit(request, claim_id):
+     profile = request.user.profile
+     if profile.role != "reviewer":
+         return HttpResponse(status=403)
+-    claim = get_object_or_404(Claim, pk=claim_id)
++
++    raw_version = request.POST.get("version", "")
++    try:
++        expected_version = int(raw_version)
++    except (TypeError, ValueError):
++        expected_version = None
++    submitted_note = request.POST.get("note", "")
++
+     try:
+         review_claim(
+-            claim,
++            claim_id,
+             request.POST.get("decision"),
+-            request.POST.get("note", ""),
+-            expected_version=request.POST.get("version"),
++            submitted_note,
++            expected_version,
++            profile,
+         )
+     except ClaimFailure as exc:
++        if exc.status == 404:
++            raise Http404("claim not found")
++        if exc.status == 403:
++            return HttpResponse(status=403)
+         if exc.status == 409:
+-            return render(request, "claims/review_home.html", {"claims": [claim], "error": exc.error}, status=409)
+-        raise
+-    return redirect("review-home")
++            current = exc.current or _load_claim_for_page(claim_id)
++            return render(request, "claims/review_conflict.html", {
++                "claim": current,
++                "note_value": submitted_note,
++                "amount_cents": cents(current.amount),
++                "conflict_error": exc.error,
++            }, status=409)
++
++        current = exc.current or _load_claim_for_page(claim_id)
++        return render(request, "claims/review_home.html", {
++            "claims": [current],
++            "error": exc.detail or "The review form could not be accepted. Please check the note length and try again.",
++        }, status=exc.status)
++
++    # The review page is a form POST, so use a 303 See Other redirect.
++    return _see_other("review-home")
+ 
+ 
+ @login_required
+ def export_claims_csv(request):
+     profile = request.user.profile
+-    if profile.role == "reviewer":
+-        queryset = Claim.objects.all()
+-    else:
+-        queryset = Claim.objects.filter(clinic=profile.organization)
+-    queryset = queryset.select_related("clinic", "batch").order_by("id")
++    queryset = scoped_claims(profile).order_by("id")
+     response = HttpResponse(content_type="text/csv")
+     response["Content-Disposition"] = 'attachment; filename="claims.csv"'
+     writer = csv.writer(response)

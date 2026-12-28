@@ -1,0 +1,33 @@
+{% load static %}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}MendPaw{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'claims/style.css' %}">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="{% url 'home' %}">MendPaw</a>
+    {% if user.is_authenticated %}
+      <nav>
+        {% if user.profile.role == "reviewer" %}
+          <a href="{% url 'review-home' %}">Review queue</a>
+          <a href="{% url 'export-claims' %}">CSV export</a>
+        {% else %}
+          <a href="{% url 'clinic-home' %}">Clinic claims</a>
+          <a href="{% url 'export-claims' %}">CSV export</a>
+        {% endif %}
+        <span class="who">{{ user.username }} · {{ user.profile.organization.name }}</span>
+        <form method="post" action="{% url 'logout' %}" class="inline">
+          {% csrf_token %}
+          <button type="submit" class="link-button">Log out</button>
+        </form>
+      </nav>
+    {% endif %}
+  </header>
+  <main class="page">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

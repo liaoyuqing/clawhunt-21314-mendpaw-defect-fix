@@ -1,0 +1,1370 @@
+# Real verifier run captured from Docker Compose (evidence extract)
+command: powershell -File scripts/run_target.ps1
+working_dir: repository root (public checkout)
+raw_capture_time_local: 2026-12-29T01:24:02+08:00
+raw_capture: full Docker capture retained outside the public repository; this file is the verbatim pytest output extract
+container_web: Python 3.12 / Django 5.1.15 / gunicorn 23.0.0 sync workers / PostgreSQL 16-alpine
+note: Docker build and container-creation lines are omitted; pytest output below is verbatim from the raw capture.
+exit_code: 1
+
+FF.........FFF...FFFFF.FF..F...FFFF..FFFFFFFF                            [100%]
+=================================== FAILURES ===================================
+______________ test_row_lock_interleaving_prevents_quota_overrun _______________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f06114f4360>
+
+    def test_row_lock_interleaving_prevents_quota_overrun(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=1000)
+        claim_a = V.create_claim_ok(dana, batch_id, animal_name="Lock A", unit_price="6.000")
+        claim_b = V.create_claim_ok(dana, batch_id, animal_name="Lock B", unit_price="6.000")
+    
+        # One independent requests.Session per thread (separate login + CSRF).
+        session_a = V.ApiClient().login("dana")
+        session_b = V.ApiClient().login("dana")
+    
+        lock_conn = V.db_connect(autocommit=False, row_factory=None)
+        results = {}
+        errors = {}
+        threads = []
+        try:
+            with lock_conn.cursor() as cur:
+                cur.execute("SELECT id FROM claims_claim WHERE id = %s FOR UPDATE", (claim_a["id"],))
+                row = cur.fetchone()
+                assert row is not None and row[0] == claim_a["id"], "failed to lock claim A"
+                cur.execute("SELECT pg_backend_pid()")
+                lock_pid = cur.fetchone()[0]
+    
+            def run_submit(key, client, claim_id):
+                try:
+                    response = V.submit_claim(client, claim_id)
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        body = {"_raw": response.text[:500]}
+                    results[key] = {"status": response.status_code, "body": body}
+                except Exception as exc:  # noqa: BLE001 - recorded and asserted below
+                    errors[key] = repr(exc)
+    
+            t1 = threading.Thread(
+                target=run_submit, args=("A", session_a, claim_a["id"]), daemon=True
+            )
+            t2 = threading.Thread(
+                target=run_submit, args=("B", session_b, claim_b["id"]), daemon=True
+            )
+            threads = [t1, t2]
+    
+            t1.start()
+            blocked = _wait_for_blocked_by(lock_pid, timeout=15)
+            if not blocked:
+                t1.join(timeout=10)
+                raise AssertionError(
+                    "claim A submit never blocked on the held claims_claim row lock; "
+                    f"results={results!r}, errors={errors!r}"
+                )
+    
+            # A is now inside submit, waiting for claim A's row.  Start B while A's
+            # transaction is still in flight, then release A after 0.8 seconds.
+            t2.start()
+            time.sleep(0.8)
+            lock_conn.commit()
+            t1.join(timeout=45)
+            t2.join(timeout=45)
+            assert not t1.is_alive() and not t2.is_alive(), (
+                f"submit threads did not finish: results={results!r}, errors={errors!r}"
+            )
+        finally:
+            if lock_conn is not None:
+                try:
+                    lock_conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    lock_conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=10)
+    
+        assert not errors, f"HTTP errors during concurrent submits: {errors!r}"
+        assert set(results) == {"A", "B"}, f"missing submit results: {results!r}"
+        statuses = {key: result["status"] for key, result in results.items()}
+>       assert Counter(statuses.values()) == Counter({200: 1, 409: 1}), (
+            "expected exactly one 200 and one 409 quota_exceeded; "
+            f"statuses={statuses!r}, results={results!r}"
+        )
+E       AssertionError: expected exactly one 200 and one 409 quota_exceeded; statuses={'B': 200, 'A': 200}, results={'B': {'status': 200, 'body': {'id': 16, 'clinic': 'willow-creek', 'batch_id': 9, 'batch_code': 'VER-0F59AA5DA00F46D39653', 'animal_name': 'Lock B', 'note': '', 'quantity': 1, 'unit_price': '6.000', 'amount_cents': 600, 'status': 'submitted', 'version': 1, 'review_note': '', 'created_at': '2026-12-28T17:23:04.465088+00:00', 'updated_at': '2026-12-28T17:23:06.250604+00:00'}}, 'A': {'status': 200, 'body': {'id': 15, 'clinic': 'willow-creek', 'batch_id': 9, 'batch_code': 'VER-0F59AA5DA00F46D39653', 'animal_name': 'Lock A', 'note': '', 'quantity': 1, 'unit_price': '6.000', 'amount_cents': 600, 'status': 'submitted', 'version': 1, 'review_note': '', 'created_at': '2026-12-28T17:23:04.331508+00:00', 'updated_at': '2026-12-28T17:23:06.104105+00:00'}}}
+E       assert Counter({200: 2}) == Counter({200: 1, 409: 1})
+E         
+E         Differing items:
+E         {200: 2} != {200: 1}
+E         Right contains 1 more item:
+E         {409: 1}
+E         Use -v to get more diff
+
+verifier/tests/test_concurrency.py:116: AssertionError
+________ test_parallel_pressure_six_threads_exactly_fill_three_thousand ________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f06114f5b20>
+
+    def test_parallel_pressure_six_threads_exactly_fill_three_thousand(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=3000)
+        claims = [
+            V.create_claim_ok(dana, batch_id, animal_name=f"Race {i}", unit_price="10.000")
+            for i in range(6)
+        ]
+        clients = []
+        for _ in range(6):
+            client = V.ApiClient().login("dana")
+            client.timeout = 60
+            clients.append(client)
+    
+        barrier = threading.Barrier(6)
+        results = [None] * 6
+        errors = {}
+    
+        def worker(index):
+            try:
+                barrier.wait(timeout=20)
+                response = V.submit_claim(clients[index], claims[index]["id"])
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = {"_raw": response.text[:500]}
+                results[index] = {"status": response.status_code, "body": body}
+            except Exception as exc:  # noqa: BLE001 - recorded and asserted below
+                errors[index] = repr(exc)
+    
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=80)
+        assert all(not thread.is_alive() for thread in threads), (
+            f"pressure submit threads did not finish: results={results!r}, errors={errors!r}"
+        )
+        assert not errors, f"HTTP errors during pressure submits: {errors!r}"
+        assert all(result is not None for result in results), f"missing results: {results!r}"
+    
+        statuses = [result["status"] for result in results]
+>       assert Counter(statuses) == Counter({200: 3, 409: 3}), (
+            f"expected exactly 3x200 and 3x409, got statuses={statuses!r}, results={results!r}"
+        )
+E       AssertionError: expected exactly 3x200 and 3x409, got statuses=[200, 200, 409, 200, 409, 200], results=[{'status': 200, 'body': {'id': 17, 'clinic': 'willow-creek', 'batch_id': 10, 'batch_code': 'VER-FCAC6F6A6A5D41509078', 'animal_name': 'Race 0', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'submitted', 'version': 1, 'review_note': '', 'created_at': '2026-12-28T17:23:07.424383+00:00', 'updated_at': '2026-12-28T17:23:13.371051+00:00'}}, {'status': 200, 'body': {'id': 18, 'clinic': 'willow-creek', 'batch_id': 10, 'batch_code': 'VER-FCAC6F6A6A5D41509078', 'animal_name': 'Race 1', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'submitted', 'version': 1, 'review_note': '', 'created_at': '2026-12-28T17:23:07.490135+00:00', 'updated_at': '2026-12-28T17:23:13.386028+00:00'}}, {'status': 409, 'body': {'error': 'quota_exceeded'}}, {'status': 200, 'body': {'id': 20, 'clinic': 'willow-creek', 'batch_id': 10, 'batch_code': 'VER-FCAC6F6A6A5D41509078', 'animal_name': 'Race 3', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'submitted', 'version': 1, 'review_note': '', 'created_at': '2026-12-28T17:23:07.624896+00:00', 'updated_at': '2026-12-28T17:23:13.398080+00:00'}}, {'status': 409, 'body': {'error': 'quota_exceeded'}}, {'status': 200, 'body': {'id': 22, 'clinic': 'willow-creek', 'batch_id': 10, 'batch_code': 'VER-FCAC6F6A6A5D41509078', 'animal_name': 'Race 5', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'submitted', 'version': 1, 'review_note': '', 'created_at': '2026-12-28T17:23:07.874554+00:00', 'updated_at': '2026-12-28T17:23:13.385098+00:00'}}]
+E       assert Counter({200: 4, 409: 2}) == Counter({200: 3, 409: 3})
+E         
+E         Differing items:
+E         {200: 4} != {200: 3}
+E         {409: 2} != {409: 3}
+E         Use -v to get more diff
+
+verifier/tests/test_concurrency.py:206: AssertionError
+________ test_legacy_float_rows_and_ledger_are_migrated_and_constrained ________
+
+    def test_legacy_float_rows_and_ledger_are_migrated_and_constrained():
+        try:
+            admin = _admin_connect()
+        except Exception as exc:  # pragma: no cover - environment failure
+            pytest.fail(
+                f"Cannot connect to admin database {V.DB_ADMIN_NAME!r} as {V.DB_USER!r} "
+                f"at {V.DB_HOST}:{V.DB_PORT}: {exc}"
+            )
+    
+        temp_db = "mendpaw_verify_mig_" + uuid.uuid4().hex[:12]
+        created = False
+        try:
+            try:
+                with admin.cursor() as cur:
+                    cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(temp_db)))
+                created = True
+            except Exception as exc:  # pragma: no cover - environment failure
+                pytest.fail(
+                    f"Cannot create temporary database {temp_db!r} (a superuser/CREATEDB role "
+                    f"is required by the verifier): {exc}"
+                )
+    
+            first = V.run_manage(["migrate", "claims", "0001", "--noinput"], temp_db)
+            assert first.returncode == 0, (
+                "migrate claims 0001 failed in temporary database\n"
+                f"stdout: {first.stdout[-2000:]}\nstderr: {first.stderr[-2000:]}"
+            )
+    
+            # Insert rows exactly as the legacy FloatField schema would have stored them.
+            conn = V.db_connect(dbname=temp_db)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO claims_organization (id, name, slug, kind) VALUES "
+                        "(%s, %s, %s, %s), (%s, %s, %s, %s)",
+                        (
+                            1, "Willow Creek Veterinary Clinic", "willow-creek", "clinic",
+                            2, "MendPaw Foundation", "mendpaw", "foundation",
+                        ),
+                    )
+                    cur.execute(
+                        "INSERT INTO claims_batch (id, code, name, quota_cents, is_active) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (1, "LEGACY-ROW", "Legacy float batch", 100000, True),
+                    )
+                    for claim_id, animal, quantity, price, stored, status, review_note in LEGACY_CLAIMS:
+                        cur.execute(
+                            "INSERT INTO claims_claim "
+                            "(id, animal_name, note, quantity, unit_price, amount, status, review_note, "
+                            " created_at, updated_at, batch_id, clinic_id) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                            (
+                                claim_id, animal, "legacy row", quantity, float(price), float(stored),
+                                status, review_note,
+                                "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00",
+                                1, 1,
+                            ),
+                        )
+                    ledger_rows = []
+                    for claim_id, animal, quantity, price, stored, status, review_note in LEGACY_CLAIMS:
+                        if status in ("submitted", "approved", "paid", "rejected", "cancelled"):
+                            ledger_rows.append((claim_id, "reserve", -float(stored)))
+                        if status in ("rejected", "cancelled"):
+                            ledger_rows.append((claim_id, "release", float(stored)))
+                    for index, (claim_id, kind, amount) in enumerate(ledger_rows, start=9101):
+                        cur.execute(
+                            "INSERT INTO claims_ledgerentry "
+                            "(id, kind, amount, created_at, batch_id, claim_id) "
+                            "VALUES (%s, %s, %s, %s, %s, %s)",
+                            (
+                                index, kind, amount, "2026-01-02T00:00:00+00:00", 1, claim_id,
+                            ),
+                        )
+                conn.commit()
+            finally:
+                conn.close()
+    
+            second = V.run_manage(["migrate", "--noinput"], temp_db)
+            assert second.returncode == 0, (
+                "migrate (latest) failed in temporary database\n"
+                f"stdout: {second.stdout[-3000:]}\nstderr: {second.stderr[-3000:]}"
+            )
+    
+            issues = []
+            conn = V.db_connect(dbname=temp_db)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT c.relname AS table_name, a.attname AS column_name,
+                               format_type(a.atttypid, a.atttypmod) AS formatted
+                        FROM pg_attribute a
+                        JOIN pg_class c ON c.oid = a.attrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public'
+                          AND c.relname = ANY(%s::text[])
+                          AND a.attnum > 0 AND NOT a.attisdropped
+                        """,
+                        (["claims_claim", "claims_ledgerentry"],),
+                    )
+                    cols = {(r["table_name"], r["column_name"]): r["formatted"] for r in cur.fetchall()}
+                    for table_name, column_name, expected in [
+                        ("claims_claim", "unit_price", "numeric(10,3)"),
+                        ("claims_claim", "amount", "numeric(12,2)"),
+                        ("claims_ledgerentry", "amount", "numeric(12,2)"),
+                    ]:
+                        actual = cols.get((table_name, column_name))
+                        if actual != expected:
+                            issues.append(
+                                f"{table_name}.{column_name}: expected {expected}, got {actual}"
+                            )
+    
+                    cur.execute("SELECT * FROM claims_claim ORDER BY id")
+                    claim_rows = {r["id"]: r for r in cur.fetchall()}
+                    for claim_id, animal, quantity, price, stored, status, review_note in LEGACY_CLAIMS:
+                        row = claim_rows.get(claim_id)
+                        if row is None:
+                            issues.append(f"claim {claim_id}: row disappeared during migration")
+                            continue
+                        expected_cents, expected_price = EXPECTED_AMOUNTS[claim_id]
+                        actual_cents = V.cents_of(row["amount"])
+                        if actual_cents != expected_cents:
+                            issues.append(
+                                f"claim {claim_id} ({animal}): amount {row['amount']!r} = "
+                                f"{actual_cents} cents, expected {expected_cents} cents"
+                            )
+                        if Decimal(str(row["unit_price"])) != Decimal(expected_price):
+                            issues.append(
+                                f"claim {claim_id}: unit_price {row['unit_price']!r}, expected {expected_price}"
+                            )
+                        if row["status"] != status:
+                            issues.append(
+                                f"claim {claim_id}: status changed from {status} to {row['status']}"
+                            )
+                        if row["quantity"] != quantity:
+                            issues.append(f"claim {claim_id}: quantity changed to {row['quantity']}")
+                        if "version" not in row:
+                            issues.append(f"claim {claim_id}: version column is missing")
+                        elif row["version"] != 1:
+                            issues.append(f"claim {claim_id}: version {row['version']!r}, expected 1")
+    
+                    cur.execute("SELECT * FROM claims_ledgerentry ORDER BY id")
+                    ledger_rows = cur.fetchall()
+                    ledger_by_claim = {}
+                    for entry in ledger_rows:
+                        ledger_by_claim.setdefault(entry["claim_id"], []).append(entry)
+                    expected_ledger_claims = set()
+                    for claim_id, animal, quantity, price, stored, status, review_note in LEGACY_CLAIMS:
+                        expected_cents, _ = EXPECTED_AMOUNTS[claim_id]
+                        expected = Counter()
+                        if status in ("submitted", "approved", "paid", "rejected", "cancelled"):
+                            expected[("reserve", -expected_cents)] += 1
+                            expected_ledger_claims.add(claim_id)
+                        if status in ("rejected", "cancelled"):
+                            expected[("release", expected_cents)] += 1
+                            expected_ledger_claims.add(claim_id)
+                        actual_entries = ledger_by_claim.get(claim_id, [])
+                        actual = Counter(
+                            (entry["kind"], V.cents_of(entry["amount"])) for entry in actual_entries
+                        )
+                        if actual != expected:
+                            issues.append(
+                                f"claim {claim_id} ledger: expected {dict(expected)}, got {dict(actual)}"
+                            )
+                    unexpected_ledger = set(ledger_by_claim) - expected_ledger_claims
+                    if unexpected_ledger:
+                        issues.append(f"unexpected ledger rows for claims: {sorted(unexpected_ledger)}")
+    
+                    total_ledger_cents = sum(V.cents_of(entry["amount"]) for entry in ledger_rows)
+                    expected_total = -(101 + 268 + 2000 + 1)
+                    if total_ledger_cents != expected_total:
+                        issues.append(
+                            f"ledger sum {total_ledger_cents} cents, expected {expected_total} cents"
+                        )
+                conn.rollback()
+            finally:
+                conn.close()
+    
+            # The per-claim/per-kind uniqueness must now be enforced by the database.
+            conn = V.db_connect(dbname=temp_db)
+            try:
+                duplicate_rejected = False
+                try:
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "INSERT INTO claims_ledgerentry "
+                                "(claim_id, batch_id, kind, amount, created_at) "
+                                "VALUES (%s, %s, %s, %s, now())",
+                                (9001, 1, "reserve", Decimal("-1.01")),
+                            )
+                except psycopg.IntegrityError:
+                    duplicate_rejected = True
+                finally:
+                    conn.rollback()
+                if not duplicate_rejected:
+                    issues.append(
+                        "database accepted a duplicate (claim_id=9001, kind=reserve) ledger row; "
+                        "per-claim per-kind uniqueness is not enforced"
+                    )
+            finally:
+                conn.close()
+    
+>           assert not issues, "Legacy migration issues:\n" + "\n".join(issues)
+E           AssertionError: Legacy migration issues:
+E             claims_claim.unit_price: expected numeric(10,3), got double precision
+E             claims_claim.amount: expected numeric(12,2), got double precision
+E             claims_ledgerentry.amount: expected numeric(12,2), got double precision
+E             claim 9001 (Legacy 1.005): amount 1.0 = 100 cents, expected 101 cents
+E             claim 9001: version column is missing
+E             claim 9002 (Legacy 2.675): amount 2.67 = 267 cents, expected 268 cents
+E             claim 9002: version column is missing
+E             claim 9003 (Legacy 6.665x3): amount 19.99 = 1999 cents, expected 2000 cents
+E             claim 9003: version column is missing
+E             claim 9004: version column is missing
+E             claim 9005: version column is missing
+E             claim 9006 (Legacy 2.675 cancelled): amount 2.67 = 267 cents, expected 268 cents
+E             claim 9006: version column is missing
+E             claim 9007: version column is missing
+E             claim 9001 ledger: expected {('reserve', -101): 1}, got {('reserve', -100): 1}
+E             claim 9002 ledger: expected {('reserve', -268): 1}, got {('reserve', -267): 1}
+E             claim 9003 ledger: expected {('reserve', -2000): 1}, got {('reserve', -1999): 1}
+E             claim 9006 ledger: expected {('reserve', -268): 1, ('release', 268): 1}, got {('reserve', -267): 1, ('release', 267): 1}
+E             ledger sum -2367 cents, expected -2370 cents
+E             database accepted a duplicate (claim_id=9001, kind=reserve) ledger row; per-claim per-kind uniqueness is not enforced
+E           assert not ['claims_claim.unit_price: expected numeric(10,3), got double precision', 'claims_claim.amount: expected numeric(12,2)...'claim 9001: version column is missing', 'claim 9002 (Legacy 2.675): amount 2.67 = 267 cents, expected 268 cents', ...]
+
+verifier/tests/test_migration.py:264: AssertionError
+________________ test_round_half_up_samples_api_and_db[1.005x1] ________________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+make_batch = <function make_batch.<locals>._make at 0x7f06114884a0>
+price = '1.005', quantity = 1, expected_cents = 101
+
+    @pytest.mark.parametrize(
+        "price,quantity,expected_cents",
+        ROUNDING_SAMPLES,
+        ids=["1.005x1", "2.675x1", "6.665x3", "12.35x3", "0.01x1"],
+    )
+    def test_round_half_up_samples_api_and_db(dana, make_batch, price, quantity, expected_cents):
+        batch_id = make_batch(quota_cents=100000)
+        response = V.create_claim(
+            dana, batch_id, unit_price=price, quantity=quantity,
+            animal_name=f"Rounding {price}x{quantity}",
+        )
+        assert response.status_code == 201, response.text[:500]
+        body = response.json()
+        db_row = V.db_claim(body["id"])
+        assert db_row is not None
+>       assert body["amount_cents"] == expected_cents, (
+            f"{price}x{quantity}: API amount_cents {body['amount_cents']} != {expected_cents}"
+        )
+E       AssertionError: 1.005x1: API amount_cents 100 != 101
+E       assert 100 == 101
+
+verifier/tests/test_money_ledger.py:35: AssertionError
+________________ test_round_half_up_samples_api_and_db[2.675x1] ________________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+make_batch = <function make_batch.<locals>._make at 0x7f0611489120>
+price = '2.675', quantity = 1, expected_cents = 268
+
+    @pytest.mark.parametrize(
+        "price,quantity,expected_cents",
+        ROUNDING_SAMPLES,
+        ids=["1.005x1", "2.675x1", "6.665x3", "12.35x3", "0.01x1"],
+    )
+    def test_round_half_up_samples_api_and_db(dana, make_batch, price, quantity, expected_cents):
+        batch_id = make_batch(quota_cents=100000)
+        response = V.create_claim(
+            dana, batch_id, unit_price=price, quantity=quantity,
+            animal_name=f"Rounding {price}x{quantity}",
+        )
+        assert response.status_code == 201, response.text[:500]
+        body = response.json()
+        db_row = V.db_claim(body["id"])
+        assert db_row is not None
+>       assert body["amount_cents"] == expected_cents, (
+            f"{price}x{quantity}: API amount_cents {body['amount_cents']} != {expected_cents}"
+        )
+E       AssertionError: 2.675x1: API amount_cents 267 != 268
+E       assert 267 == 268
+
+verifier/tests/test_money_ledger.py:35: AssertionError
+_________________ test_numeric_column_types_and_version_column _________________
+
+    def test_numeric_column_types_and_version_column():
+        rows = V.db_query(
+            """
+            SELECT c.relname AS table_name, a.attname AS column_name,
+                   format_type(a.atttypid, a.atttypmod) AS formatted,
+                   t.typname AS type_name
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_type t ON t.oid = a.atttypid
+            WHERE n.nspname = 'public'
+              AND c.relname = ANY(%s::text[])
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+            """,
+            (["claims_claim", "claims_ledgerentry"],),
+        )
+        actual = {(r["table_name"], r["column_name"]): r for r in rows}
+        issues = []
+        for table_name, column_name, expected in [
+            ("claims_claim", "unit_price", "numeric(10,3)"),
+            ("claims_claim", "amount", "numeric(12,2)"),
+            ("claims_ledgerentry", "amount", "numeric(12,2)"),
+        ]:
+            row = actual.get((table_name, column_name))
+            if row is None:
+                issues.append(f"{table_name}.{column_name}: column is missing")
+            elif row["formatted"] != expected:
+                issues.append(
+                    f"{table_name}.{column_name}: expected {expected}, got {row['formatted']}"
+                )
+        version_row = actual.get(("claims_claim", "version"))
+        if version_row is None:
+            issues.append("claims_claim.version: column is missing")
+        elif version_row["type_name"] not in ("int2", "int4", "int8"):
+            issues.append(
+                f"claims_claim.version: expected an integer type, got {version_row['formatted']}"
+            )
+>       assert not issues, "\n".join(issues)
+E       AssertionError: claims_claim.unit_price: expected numeric(10,3), got double precision
+E         claims_claim.amount: expected numeric(12,2), got double precision
+E         claims_ledgerentry.amount: expected numeric(12,2), got double precision
+E         claims_claim.version: column is missing
+E       assert not ['claims_claim.unit_price: expected numeric(10,3), got double precision', 'claims_claim.amount: expected numeric(12,2)..., 'claims_ledgerentry.amount: expected numeric(12,2), got double precision', 'claims_claim.version: column is missing']
+
+verifier/tests/test_money_ledger.py:83: AssertionError
+_______________ test_submit_writes_exactly_one_negative_reserve ________________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f0611489da0>
+
+    def test_submit_writes_exactly_one_negative_reserve(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=10000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="1.005", quantity=1, animal_name="Reserve 1.005")
+    
+        response = V.submit_claim(dana, claim["id"])
+        assert response.status_code == 200, response.text[:500]
+>       assert response.json()["amount_cents"] == 101
+E       assert 100 == 101
+
+verifier/tests/test_money_ledger.py:92: AssertionError
+__________ test_reject_writes_one_positive_release_and_balances_batch __________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f0611489ee0>
+
+    def test_reject_writes_one_positive_release_and_balances_batch(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=10000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="2.675", quantity=1, animal_name="Reject 2.675")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+    
+        body = V.review_ok(mara, claim["id"], "rejected", note="missing record")
+        assert body["status"] == "rejected"
+        assert body["review_note"] == "missing record"
+        assert V.db_claim(claim["id"])["review_note"] == "missing record"
+    
+        entries = V.db_ledger(claim["id"])
+>       assert len(entries) == 2, f"expected reserve + release, got {entries!r}"
+E       AssertionError: expected reserve + release, got [{'id': 28, 'kind': 'reserve', 'amount': -2.67, 'created_at': datetime.datetime(2026, 12, 28, 17, 23, 34, 527688, tzinfo=datetime.timezone.utc), 'batch_id': 28, 'claim_id': 42}]
+E       assert 1 == 2
+E        +  where 1 = len([{'amount': -2.67, 'batch_id': 28, 'claim_id': 42, 'created_at': datetime.datetime(2026, 12, 28, 17, 23, 34, 527688, tzinfo=datetime.timezone.utc), ...}])
+
+verifier/tests/test_money_ledger.py:122: AssertionError
+________________ test_approved_and_paid_do_not_release_reserve _________________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f0611489f80>
+
+    def test_approved_and_paid_do_not_release_reserve(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="1.005", quantity=1, animal_name="Paid no release")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+        assert V.review_ok(mara, claim["id"], "approved", note="approved").get("status") == "approved"
+        paid = V.pay_ok(mara, claim["id"])
+        assert paid["status"] == "paid"
+    
+        entries = V.db_ledger(claim["id"])
+        assert len(entries) == 1, f"approved/paid must not add a release: {entries!r}"
+        assert entries[0]["kind"] == "reserve"
+>       assert V.cents_of(entries[0]["amount"]) == -101
+E       assert -100 == -101
+E        +  where -100 = <function cents_of at 0x7f06115a9080>(-1.0)
+E        +    where <function cents_of at 0x7f06115a9080> = V.cents_of
+
+verifier/tests/test_money_ledger.py:148: AssertionError
+___ test_cancel_occupied_claim_writes_release_once_and_repeat_is_idempotent ____
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f061148a2a0>
+
+    def test_cancel_occupied_claim_writes_release_once_and_repeat_is_idempotent(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=5000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="12.35", quantity=3, animal_name="Cancel 12.35x3")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+    
+        first = V.cancel_ok(dana, claim["id"])
+        assert first["status"] == "cancelled"
+        version_after_cancel = first["version"]
+    
+        entries = V.db_ledger(claim["id"])
+        assert len(entries) == 2, entries
+        assert Counter(e["kind"] for e in entries) == {"reserve": 1, "release": 1}
+        by_kind = {e["kind"]: V.cents_of(e["amount"]) for e in entries}
+        assert by_kind == {"reserve": -3705, "release": 3705}
+        second = V.cancel_ok(dana, claim["id"])
+        assert second["id"] == claim["id"]
+        assert second["status"] == "cancelled"
+        assert second["version"] == version_after_cancel, "idempotent cancel must not bump version"
+    
+        entries_after = V.db_ledger(claim["id"])
+>       assert len(entries_after) == 2, f"repeat cancel duplicated ledger rows: {entries_after!r}"
+E       AssertionError: repeat cancel duplicated ledger rows: [{'id': 30, 'kind': 'reserve', 'amount': -37.05, 'created_at': datetime.datetime(2026, 12, 28, 17, 23, 36, 147829, tzinfo=datetime.timezone.utc), 'batch_id': 30, 'claim_id': 44}, {'id': 31, 'kind': 'release', 'amount': 37.05, 'created_at': datetime.datetime(2026, 12, 28, 17, 23, 36, 270915, tzinfo=datetime.timezone.utc), 'batch_id': 30, 'claim_id': 44}, {'id': 32, 'kind': 'release', 'amount': 37.05, 'created_at': datetime.datetime(2026, 12, 28, 17, 23, 36, 384421, tzinfo=datetime.timezone.utc), 'batch_id': 30, 'claim_id': 44}]
+E       assert 3 == 2
+E        +  where 3 = len([{'amount': -37.05, 'batch_id': 30, 'claim_id': 44, 'created_at': datetime.datetime(2026, 12, 28, 17, 23, 36, 147829, ... 'claim_id': 44, 'created_at': datetime.datetime(2026, 12, 28, 17, 23, 36, 384421, tzinfo=datetime.timezone.utc), ...}])
+
+verifier/tests/test_money_ledger.py:174: AssertionError
+__________________ test_paid_cancel_conflict_changes_nothing ___________________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f061148af20>
+
+    def test_paid_cancel_conflict_changes_nothing(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="0.010", quantity=1, animal_name="Paid cancel")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+        V.review_ok(mara, claim["id"], "approved", note="paid path")
+        V.pay_ok(mara, claim["id"])
+    
+        paid = V.get_claim_ok(mara, claim["id"])
+        assert paid["status"] == "paid"
+        paid_version = paid["version"]
+        entries_before = [
+            (e["id"], e["kind"], V.cents_of(e["amount"])) for e in V.db_ledger(claim["id"])
+        ]
+        assert [kind for _, kind, _ in entries_before] == ["reserve"]
+    
+        response = V.cancel_claim(dana, claim["id"])
+>       assert response.status_code == 409, (
+            f"paid cancel expected HTTP 409, got {response.status_code}: {response.text[:500]}"
+        )
+E       AssertionError: paid cancel expected HTTP 409, got 200: {"id": 46, "clinic": "willow-creek", "batch_id": 32, "batch_code": "VER-4BCF74EEA925407DA1B2", "animal_name": "Paid cancel", "note": "", "quantity": 1, "unit_price": "0.010", "amount_cents": 1, "status": "cancelled", "version": 1, "review_note": "paid path", "created_at": "2026-12-28T17:23:37.116988+00:00", "updated_at": "2026-12-28T17:23:37.638108+00:00"}
+E       assert 200 == 409
+E        +  where 200 = <Response [200]>.status_code
+
+verifier/tests/test_money_ledger.py:210: AssertionError
+________ test_batch_usage_counts_only_occupied_statuses_and_matches_db _________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f06114f7ba0>
+
+    def test_batch_usage_counts_only_occupied_statuses_and_matches_db(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=20000)
+    
+        def make(name, price):
+            return V.create_claim_ok(dana, batch_id, unit_price=price, quantity=1, animal_name=name)
+    
+        submitted = make("Usage Submitted", "6.000")
+        assert V.submit_claim(dana, submitted["id"]).status_code == 200
+    
+        approved = make("Usage Approved", "1.005")
+        assert V.submit_claim(dana, approved["id"]).status_code == 200
+        V.review_ok(mara, approved["id"], "approved", note="ok")
+    
+        paid = make("Usage Paid", "20.000")
+        assert V.submit_claim(dana, paid["id"]).status_code == 200
+        V.review_ok(mara, paid["id"], "approved", note="ok")
+        V.pay_ok(mara, paid["id"])
+    
+        rejected = make("Usage Rejected", "30.000")
+        assert V.submit_claim(dana, rejected["id"]).status_code == 200
+        V.review_ok(mara, rejected["id"], "rejected", note="no")
+    
+        cancelled = make("Usage Cancelled", "40.000")
+        assert V.submit_claim(dana, cancelled["id"]).status_code == 200
+        V.cancel_ok(dana, cancelled["id"])
+    
+        draft = make("Usage Draft", "50.000")
+    
+        expected_used = 600 + 101 + 2000
+        entry = V.batch_entry(dana, batch_id)
+        current_statuses = {
+            claim["animal_name"]: V.db_claim(claim["id"])["status"]
+            for claim in (submitted, approved, paid, rejected, cancelled, draft)
+        }
+        assert entry["quota_cents"] == 20000
+>       assert entry["used_cents"] == expected_used, (
+            f"used_cents {entry['used_cents']} != {expected_used}; statuses={current_statuses}"
+        )
+E       AssertionError: used_cents 2700 != 2701; statuses={'Usage Submitted': 'submitted', 'Usage Approved': 'approved', 'Usage Paid': 'paid', 'Usage Rejected': 'rejected', 'Usage Cancelled': 'cancelled', 'Usage Draft': 'draft'}
+E       assert 2700 == 2701
+
+verifier/tests/test_money_ledger.py:265: AssertionError
+_______________ test_cross_clinic_read_submit_cancel_returns_404 _______________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+rowan = <support.ApiClient object at 0x7f061151eb70>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f06114f63e0>
+
+    def test_cross_clinic_read_submit_cancel_returns_404(dana, rowan, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        dana_claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Willow secret")
+        rowan_claim = V.create_claim_ok(rowan, batch_id, unit_price="10.000", animal_name="Juniper secret")
+    
+        # Reviewer can read both.
+        assert V.get_claim(mara, dana_claim["id"]).status_code == 200
+        assert V.get_claim(mara, rowan_claim["id"]).status_code == 200
+    
+        issues = []
+        for actor, actor_label, target_claim, target_label in [
+            (rowan, "rowan", dana_claim, "dana"),
+            (dana, "dana", rowan_claim, "rowan"),
+        ]:
+            for method, response in [
+                ("GET", V.get_claim(actor, target_claim["id"])),
+                ("POST submit", V.submit_claim(actor, target_claim["id"])),
+                ("POST cancel", V.cancel_claim(actor, target_claim["id"])),
+            ]:
+                if response.status_code != 404:
+                    issues.append(
+                        f"{actor_label} {method} on {target_label}'s claim {target_claim['id']}: "
+                        f"expected 404, got {response.status_code} ({response.text[:200]!r})"
+                    )
+>       assert not issues, "\n".join(issues)
+E       AssertionError: rowan GET on dana's claim 56: expected 404, got 200 ('{"id": 56, "clinic": "willow-creek", "batch_id": 36, "batch_code": "VER-74EA915E297D4990A2C4", "animal_name": "Willow secret", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000, ')
+E         rowan POST submit on dana's claim 56: expected 404, got 200 ('{"id": 56, "clinic": "willow-creek", "batch_id": 36, "batch_code": "VER-74EA915E297D4990A2C4", "animal_name": "Willow secret", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000, ')
+E         rowan POST cancel on dana's claim 56: expected 404, got 200 ('{"id": 56, "clinic": "willow-creek", "batch_id": 36, "batch_code": "VER-74EA915E297D4990A2C4", "animal_name": "Willow secret", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000, ')
+E         dana GET on rowan's claim 57: expected 404, got 200 ('{"id": 57, "clinic": "juniper-lane", "batch_id": 36, "batch_code": "VER-74EA915E297D4990A2C4", "animal_name": "Juniper secret", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000,')
+E         dana POST submit on rowan's claim 57: expected 404, got 200 ('{"id": 57, "clinic": "juniper-lane", "batch_id": 36, "batch_code": "VER-74EA915E297D4990A2C4", "animal_name": "Juniper secret", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000,')
+E         dana POST cancel on rowan's claim 57: expected 404, got 200 ('{"id": 57, "clinic": "juniper-lane", "batch_id": 36, "batch_code": "VER-74EA915E297D4990A2C4", "animal_name": "Juniper secret", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000,')
+E       assert not ['rowan GET on dana\'s claim 56: expected 404, got 200 (\'{"id": 56, "clinic": "willow-creek", "batch_id": 36, "batch_...90A2C4", "animal_name": "Juniper secret", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000,\')']
+
+verifier/tests/test_permissions_versions.py:88: AssertionError
+_____________ test_review_on_draft_returns_409_invalid_transition ______________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f06114f56c0>
+
+    def test_review_on_draft_returns_409_invalid_transition(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Review draft")
+        response = V.review_claim(mara, claim["id"], "approved", 1, note="must not apply")
+>       assert response.status_code == 409, (
+            f"review on draft expected 409, got {response.status_code}: {response.text[:500]}"
+        )
+E       AssertionError: review on draft expected 409, got 200: {"id": 62, "clinic": "willow-creek", "batch_id": 41, "batch_code": "VER-B43B7094A0124A64B329", "animal_name": "Review draft", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000, "status": "approved", "version": 1, "review_note": "must not apply", "created_at": "2026-12-28T17:23:43.531326+00:00", "updated_at": "2026-12-28T17:23:43.572890+00:00"}
+E       assert 200 == 409
+E        +  where 200 = <Response [200]>.status_code
+
+verifier/tests/test_permissions_versions.py:198: AssertionError
+_____________ test_pay_on_submitted_returns_409_invalid_transition _____________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f061148a520>
+
+    def test_pay_on_submitted_returns_409_invalid_transition(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Pay submitted")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+        current = V.get_claim_ok(mara, claim["id"])
+    
+        response = V.pay_claim(mara, claim["id"], current["version"])
+>       assert response.status_code == 409, (
+            f"pay on submitted expected 409, got {response.status_code}: {response.text[:500]}"
+        )
+E       AssertionError: pay on submitted expected 409, got 200: {"id": 63, "clinic": "willow-creek", "batch_id": 42, "batch_code": "VER-EE0CDC8E98FD4D3CBA6C", "animal_name": "Pay submitted", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000, "status": "paid", "version": 1, "review_note": "", "created_at": "2026-12-28T17:23:43.746593+00:00", "updated_at": "2026-12-28T17:23:43.884690+00:00"}
+E       assert 200 == 409
+E        +  where 200 = <Response [200]>.status_code
+
+verifier/tests/test_permissions_versions.py:224: AssertionError
+_______________ test_reject_releases_once_and_increments_version _______________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f061148a840>
+
+    def test_reject_releases_once_and_increments_version(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Reject version")
+        submitted = V.submit_ok(dana, claim["id"])
+        base_version = submitted["version"]
+        rejected = V.review_ok(mara, claim["id"], "rejected", base_version, note="rejected once")
+>       assert rejected["version"] == base_version + 1, rejected
+E       AssertionError: {'amount_cents': 1000, 'animal_name': 'Reject version', 'batch_code': 'VER-4E637306EE6A4F8D8786', 'batch_id': 43, ...}
+E       assert 1 == (1 + 1)
+
+verifier/tests/test_permissions_versions.py:245: AssertionError
+_____________ test_pay_after_reject_returns_409_invalid_transition _____________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f061148a2a0>
+
+    def test_pay_after_reject_returns_409_invalid_transition(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Pay rejected")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+        rejected = V.review_ok(mara, claim["id"], "rejected", note="not payable")
+        assert rejected["status"] == "rejected"
+    
+        response = V.pay_claim(mara, claim["id"], rejected["version"])
+>       assert response.status_code == 409, (
+            f"pay on rejected expected 409, got {response.status_code}: {response.text[:500]}"
+        )
+E       AssertionError: pay on rejected expected 409, got 200: {"id": 65, "clinic": "willow-creek", "batch_id": 44, "batch_code": "VER-93959546A88B42C6A619", "animal_name": "Pay rejected", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000, "status": "paid", "version": 1, "review_note": "not payable", "created_at": "2026-12-28T17:23:44.532502+00:00", "updated_at": "2026-12-28T17:23:44.763727+00:00"}
+E       assert 200 == 409
+E        +  where 200 = <Response [200]>.status_code
+
+verifier/tests/test_permissions_versions.py:265: AssertionError
+__________ test_stale_review_version_returns_conflict_and_keeps_data ___________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f0611489580>
+
+    def test_stale_review_version_returns_conflict_and_keeps_data(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Stale review")
+        submitted = V.submit_ok(dana, claim["id"])
+        stale_version = submitted["version"]
+    
+        first = V.review_ok(mara, claim["id"], "approved", stale_version, note="first reviewer")
+        first_version = first["version"]
+    
+        response = V.review_claim(mara, claim["id"], "rejected", stale_version, note="stale reviewer")
+>       assert response.status_code == 409, (
+            f"stale review expected 409, got {response.status_code}: {response.text[:500]}"
+        )
+E       AssertionError: stale review expected 409, got 200: {"id": 68, "clinic": "willow-creek", "batch_id": 47, "batch_code": "VER-EF159565D6764D5DA279", "animal_name": "Stale review", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000, "status": "rejected", "version": 1, "review_note": "stale reviewer", "created_at": "2026-12-28T17:23:45.607442+00:00", "updated_at": "2026-12-28T17:23:45.793813+00:00"}
+E       assert 200 == 409
+E        +  where 200 = <Response [200]>.status_code
+
+verifier/tests/test_permissions_versions.py:337: AssertionError
+____________ test_stale_pay_version_returns_conflict_and_keeps_data ____________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f0611489b20>
+
+    def test_stale_pay_version_returns_conflict_and_keeps_data(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Stale pay")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+        V.review_ok(mara, claim["id"], "approved", note="ready")
+        current = V.get_claim_ok(mara, claim["id"])
+    
+        response = V.pay_claim(mara, claim["id"], current["version"] + 7)
+>       assert response.status_code == 409, (
+            f"stale pay expected 409, got {response.status_code}: {response.text[:500]}"
+        )
+E       AssertionError: stale pay expected 409, got 200: {"id": 69, "clinic": "willow-creek", "batch_id": 48, "batch_code": "VER-C91E337ACA274C1599EB", "animal_name": "Stale pay", "note": "", "quantity": 1, "unit_price": "10.000", "amount_cents": 1000, "status": "paid", "version": 1, "review_note": "ready", "created_at": "2026-12-28T17:23:45.973799+00:00", "updated_at": "2026-12-28T17:23:46.252548+00:00"}
+E       assert 200 == 409
+E        +  where 200 = <Response [200]>.status_code
+
+verifier/tests/test_permissions_versions.py:364: AssertionError
+__ test_version_increments_on_valid_transitions_and_not_on_idempotent_actions __
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f06114884a0>
+
+    def test_version_increments_on_valid_transitions_and_not_on_idempotent_actions(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+    
+        # create 1 -> submit 2 -> review 3 -> pay 4
+        paid_claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Version flow")
+        assert paid_claim["version"] == 1
+>       assert V.db_claim(paid_claim["id"]).get("version") == 1
+E       AssertionError: assert None == 1
+E        +  where None = <built-in method get of dict object at 0x7f0610ff22c0>('version')
+E        +    where <built-in method get of dict object at 0x7f0610ff22c0> = {'amount': 10.0, 'animal_name': 'Version flow', 'batch_id': 49, 'clinic_id': 2, ...}.get
+E        +      where {'amount': 10.0, 'animal_name': 'Version flow', 'batch_id': 49, 'clinic_id': 2, ...} = <function db_claim at 0x7f06115a8ea0>(70)
+E        +        where <function db_claim at 0x7f06115a8ea0> = V.db_claim
+
+verifier/tests/test_permissions_versions.py:385: AssertionError
+__________ test_concurrent_review_with_same_version_only_one_succeeds __________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f0611488400>
+
+    def test_concurrent_review_with_same_version_only_one_succeeds(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Concurrent review")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+        base = V.get_claim_ok(mara, claim["id"])
+        base_version = base["version"]
+    
+        client_one = V.ApiClient().login("mara")
+        client_two = V.ApiClient().login("mara")
+        barrier = threading.Barrier(2)
+        results = {}
+        errors = {}
+        notes = {"one": "Winner one", "two": "Winner two"}
+        decisions = {"one": "approved", "two": "rejected"}
+    
+        def worker(key, client):
+            try:
+                barrier.wait(timeout=20)
+                response = V.review_claim(
+                    client, claim["id"], decisions[key], base_version, note=notes[key]
+                )
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = {"_raw": response.text[:500]}
+                results[key] = {"status": response.status_code, "body": body}
+            except Exception as exc:  # noqa: BLE001
+                errors[key] = repr(exc)
+    
+        threads = [
+            threading.Thread(target=worker, args=("one", client_one), daemon=True),
+            threading.Thread(target=worker, args=("two", client_two), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=45)
+        assert all(not thread.is_alive() for thread in threads), f"review threads still running: {results!r}, {errors!r}"
+        assert not errors, f"HTTP errors during concurrent review: {errors!r}"
+        assert set(results) == {"one", "two"}, results
+    
+        statuses = {key: result["status"] for key, result in results.items()}
+>       assert Counter(statuses.values()) == Counter({200: 1, 409: 1}), (
+            f"exactly one review must win; statuses={statuses!r}, results={results!r}"
+        )
+E       AssertionError: exactly one review must win; statuses={'two': 200, 'one': 200}, results={'two': {'status': 200, 'body': {'id': 71, 'clinic': 'willow-creek', 'batch_id': 50, 'batch_code': 'VER-D191508F84A64F978672', 'animal_name': 'Concurrent review', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'approved', 'version': 1, 'review_note': 'Winner one', 'created_at': '2026-12-28T17:23:46.721003+00:00', 'updated_at': '2026-12-28T17:23:48.262650+00:00'}}, 'one': {'status': 200, 'body': {'id': 71, 'clinic': 'willow-creek', 'batch_id': 50, 'batch_code': 'VER-D191508F84A64F978672', 'animal_name': 'Concurrent review', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'approved', 'version': 1, 'review_note': 'Winner one', 'created_at': '2026-12-28T17:23:46.721003+00:00', 'updated_at': '2026-12-28T17:23:48.262650+00:00'}}}
+E       assert Counter({200: 2}) == Counter({200: 1, 409: 1})
+E         
+E         Differing items:
+E         {200: 2} != {200: 1}
+E         Right contains 1 more item:
+E         {409: 1}
+E         Use -v to get more diff
+
+verifier/tests/test_permissions_versions.py:458: AssertionError
+_______________ test_claims_list_paginates_and_uses_bounded_sql ________________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f06114f4540>
+
+    @pytest.mark.usefixtures("django_ready")
+    def test_claims_list_paginates_and_uses_bounded_sql(dana, mara, make_batch):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+    
+        batch_id = make_batch(quota_cents=100000)
+        created = []
+        for index in range(7):
+            claim = V.create_claim_ok(
+                dana, batch_id, animal_name=f"Query list {index}", unit_price="1.000"
+            )
+            created.append(claim["id"])
+        assert V.submit_claim(dana, created[0]).status_code == 200
+    
+        total = V.db_scalar("SELECT count(*) FROM claims_claim")
+        client = _logged_in_test_client("mara")
+        with CaptureQueriesContext(connection) as captured:
+            response = client.get("/api/claims/?page=1&page_size=5")
+        sql_count = len(captured.captured_queries)
+        sql_statements = [entry["sql"] for entry in captured.captured_queries]
+    
+        issues = []
+        data = None
+        if response.status_code != 200:
+            issues.append(f"expected HTTP 200, got {response.status_code}: {response.content[:300]!r}")
+        else:
+            try:
+                data = response.json()
+            except ValueError as exc:
+                issues.append(f"response is not JSON: {exc}: {response.content[:300]!r}")
+    
+        if isinstance(data, dict):
+            if data.get("page") != 1:
+                issues.append(f"page expected 1, got {data.get('page')!r}")
+            if data.get("page_size") != 5:
+                issues.append(f"page_size expected 5, got {data.get('page_size')!r}")
+            if data.get("count") != total:
+                issues.append(f"count expected DB total {total}, got {data.get('count')!r}")
+            results = data.get("results")
+            if not isinstance(results, list):
+                issues.append(f"results is not a list: {results!r}")
+            else:
+                expected_len = min(5, total)
+                if len(results) != expected_len:
+                    issues.append(
+                        f"page=1&page_size=5 expected {expected_len} results, got {len(results)}"
+                    )
+                ids = [item.get("id") for item in results]
+                if ids != sorted(ids):
+                    issues.append(f"results are not ordered by id ascending: {ids!r}")
+                if len(ids) != len(set(ids)):
+                    issues.append(f"results contain duplicate ids: {ids!r}")
+                for item in results:
+                    missing = V.REQUIRED_CLAIM_FIELDS - set(item)
+                    if missing:
+                        issues.append(f"claim {item.get('id')} missing fields: {sorted(missing)}")
+                        break
+        elif data is not None:
+            issues.append(f"response JSON is not an object: {data!r}")
+    
+        if sql_count > 10:
+            issues.append(f"GET /api/claims/?page=1&page_size=5 issued {sql_count} SQL queries (limit 10)")
+    
+>       assert not issues, (
+            "\n".join(issues)
+            + f"\nCaptured SQL ({sql_count}):\n"
+            + "\n".join(f"  {index + 1}. {statement[:260]}" for index, statement in enumerate(sql_statements[:20]))
+        )
+E       AssertionError: page_size expected 5, got 20
+E         page=1&page_size=5 expected 5 results, got 21
+E         GET /api/claims/?page=1&page_size=5 issued 46 SQL queries (limit 10)
+E         Captured SQL (46):
+E           1. SELECT "django_session"."session_key", "django_session"."session_data", "django_session"."expire_date" FROM "django_session" WHERE ("django_session"."expire_date" > '2026-12-28 17:23:50.568244+00:00'::timestamptz AND "django_session"."session_key" = 'cev3guand
+E           2. SELECT "auth_user"."id", "auth_user"."password", "auth_user"."last_login", "auth_user"."is_superuser", "auth_user"."username", "auth_user"."first_name", "auth_user"."last_name", "auth_user"."email", "auth_user"."is_staff", "auth_user"."is_active", "auth_user".
+E           3. SELECT "claims_profile"."id", "claims_profile"."user_id", "claims_profile"."role", "claims_profile"."organization_id" FROM "claims_profile" WHERE "claims_profile"."user_id" = 3 LIMIT 21
+E           4. SELECT "claims_claim"."id", "claims_claim"."clinic_id", "claims_claim"."batch_id", "claims_claim"."animal_name", "claims_claim"."note", "claims_claim"."quantity", "claims_claim"."unit_price", "claims_claim"."amount", "claims_claim"."status", "claims_claim"."re
+E           5. SELECT "claims_organization"."id", "claims_organization"."name", "claims_organization"."slug", "claims_organization"."kind" FROM "claims_organization" WHERE "claims_organization"."id" = 2 LIMIT 21
+E           6. SELECT "claims_batch"."id", "claims_batch"."code", "claims_batch"."name", "claims_batch"."quota_cents", "claims_batch"."is_active" FROM "claims_batch" WHERE "claims_batch"."id" = 1 LIMIT 21
+E           7. SELECT "claims_organization"."id", "claims_organization"."name", "claims_organization"."slug", "claims_organization"."kind" FROM "claims_organization" WHERE "claims_organization"."id" = 2 LIMIT 21
+E           8. SELECT "claims_batch"."id", "claims_batch"."code", "claims_batch"."name", "claims_batch"."quota_cents", "claims_batch"."is_active" FROM "claims_batch" WHERE "claims_batch"."id" = 1 LIMIT 21
+E           9. SELECT "claims_organization"."id", "claims_organization"."name", "claims_organization"."slug", "claims_organization"."kind" FROM "claims_organization" WHERE "claims_organization"."id" = 2 LIMIT 21
+E           10. SELECT "claims_batch"."id", "claims_batch"."code", "claims_batch"."name", "claims_batch"."quota_cents", "claims_batch"."is_active" FROM "claims_batch" WHERE "claims_batch"."id" = 1 LIMIT 21
+E           11. SELECT "claims_organization"."id", "claims_organization"."name", "claims_organization"."slug", "claims_organization"."kind" FROM "claims_organization" WHERE "claims_organization"."id" = 2 LIMIT 21
+E           12. SELECT "claims_batch"."id", "claims_batch"."code", "claims_batch"."name", "claims_batch"."quota_cents", "claims_batch"."is_active" FROM "claims_batch" WHERE "claims_batch"."id" = 1 LIMIT 21
+E           13. SELECT "claims_organization"."id", "claims_organization"."name", "claims_organization"."slug", "claims_organization"."kind" FROM "claims_organization" WHERE "claims_organization"."id" = 2 LIMIT 21
+E           14. SELECT "claims_batch"."id", "claims_batch"."code", "claims_batch"."name", "claims_batch"."quota_cents", "claims_batch"."is_active" FROM "claims_batch" WHERE "claims_batch"."id" = 2 LIMIT 21
+E           15. SELECT "claims_organization"."id", "claims_organization"."name", "claims_organization"."slug", "claims_organization"."kind" FROM "claims_organization" WHERE "claims_organization"."id" = 2 LIMIT 21
+E           16. SELECT "claims_batch"."id", "claims_batch"."code", "claims_batch"."name", "claims_batch"."quota_cents", "claims_batch"."is_active" FROM "claims_batch" WHERE "claims_batch"."id" = 1 LIMIT 21
+E           17. SELECT "claims_organization"."id", "claims_organization"."name", "claims_organization"."slug", "claims_organization"."kind" FROM "claims_organization" WHERE "claims_organization"."id" = 2 LIMIT 21
+E           18. SELECT "claims_batch"."id", "claims_batch"."code", "claims_batch"."name", "claims_batch"."quota_cents", "claims_batch"."is_active" FROM "claims_batch" WHERE "claims_batch"."id" = 2 LIMIT 21
+E           19. SELECT "claims_organization"."id", "claims_organization"."name", "claims_organization"."slug", "claims_organization"."kind" FROM "claims_organization" WHERE "claims_organization"."id" = 2 LIMIT 21
+E           20. SELECT "claims_batch"."id", "claims_batch"."code", "claims_batch"."name", "claims_batch"."quota_cents", "claims_batch"."is_active" FROM "claims_batch" WHERE "claims_batch"."id" = 1 LIMIT 21
+E       assert not ['page_size expected 5, got 20', 'page=1&page_size=5 expected 5 results, got 21', 'GET /api/claims/?page=1&page_size=5 issued 46 SQL queries (limit 10)']
+
+verifier/tests/test_query_bounds.py:111: AssertionError
+___________ test_batches_list_uses_bounded_sql_and_consistent_totals ___________
+
+dana = <support.ApiClient object at 0x7f061152d580>
+mara = <support.ApiClient object at 0x7f0611a67920>
+make_batch = <function make_batch.<locals>._make at 0x7f06108ec680>
+
+    @pytest.mark.usefixtures("django_ready")
+    def test_batches_list_uses_bounded_sql_and_consistent_totals(dana, mara, make_batch):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+    
+        batch_id = make_batch(quota_cents=5000)
+        claim = V.create_claim_ok(
+            dana, batch_id, animal_name="Query batch used", unit_price="6.000"
+        )
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+    
+        db_batches = V.db_query(
+            "SELECT id, code, name, quota_cents, is_active FROM claims_batch ORDER BY id"
+        )
+        db_by_id = {row["id"]: row for row in db_batches}
+        db_used_rows = V.db_query(
+            "SELECT batch_id, COALESCE(SUM(amount), 0) AS total FROM claims_claim "
+            "WHERE status IN ('submitted', 'approved', 'paid') GROUP BY batch_id"
+        )
+        db_used = {row["batch_id"]: V.cents_of(row["total"]) for row in db_used_rows}
+    
+        client = _logged_in_test_client("mara")
+        with CaptureQueriesContext(connection) as captured:
+            response = client.get("/api/batches/")
+        sql_count = len(captured.captured_queries)
+        sql_statements = [entry["sql"] for entry in captured.captured_queries]
+    
+        issues = []
+        data = None
+        if response.status_code != 200:
+            issues.append(f"expected HTTP 200, got {response.status_code}: {response.content[:300]!r}")
+        else:
+            try:
+                data = response.json()
+            except ValueError as exc:
+                issues.append(f"response is not JSON: {exc}: {response.content[:300]!r}")
+    
+        if isinstance(data, dict):
+            results = data.get("results")
+            if not isinstance(results, list):
+                issues.append(f"results is not a list: {results!r}")
+            else:
+                ids = [item.get("id") for item in results]
+                if ids != sorted(ids):
+                    issues.append(f"results are not ordered by id ascending: {ids!r}")
+                if set(ids) != set(db_by_id):
+                    issues.append(
+                        f"batch ids mismatch: API-only={sorted(set(ids) - set(db_by_id))}, "
+                        f"DB-only={sorted(set(db_by_id) - set(ids))}"
+                    )
+                if len(ids) != len(db_by_id):
+                    issues.append(f"expected {len(db_by_id)} batch rows, got {len(ids)}")
+                for item in results:
+                    missing = {
+                        "id", "code", "name", "quota_cents", "used_cents",
+                        "remaining_cents", "is_active",
+                    } - set(item)
+                    if missing:
+                        issues.append(f"batch {item.get('id')} missing fields: {sorted(missing)}")
+                        continue
+                    row = db_by_id.get(item["id"])
+                    if row is None:
+                        continue
+                    expected_used = db_used.get(item["id"], 0)
+                    if item.get("used_cents") != expected_used:
+                        issues.append(
+                            f"batch {item['id']}: used_cents {item.get('used_cents')!r} != DB {expected_used}"
+                        )
+                    if item.get("remaining_cents") != max(row["quota_cents"] - expected_used, 0):
+                        issues.append(
+                            f"batch {item['id']}: remaining_cents {item.get('remaining_cents')!r} inconsistent"
+                        )
+                    if item.get("quota_cents") != row["quota_cents"]:
+                        issues.append(f"batch {item['id']}: quota_cents mismatch")
+                    if item.get("code") != row["code"] or item.get("name") != row["name"]:
+                        issues.append(f"batch {item['id']}: code/name mismatch")
+                    if bool(item.get("is_active")) != bool(row["is_active"]):
+                        issues.append(f"batch {item['id']}: is_active mismatch")
+                our = next((item for item in results if item.get("id") == batch_id), None)
+                if our is None:
+                    issues.append(f"temporary batch {batch_id} missing from /api/batches/")
+                elif our.get("used_cents") != 600 or our.get("remaining_cents") != 4400:
+                    issues.append(
+                        f"temporary batch expected used=600/remaining=4400, got "
+                        f"{our.get('used_cents')}/{our.get('remaining_cents')}"
+                    )
+        elif data is not None:
+            issues.append(f"response JSON is not an object: {data!r}")
+    
+        if sql_count > 6:
+            issues.append(f"GET /api/batches/ issued {sql_count} SQL queries (limit 6)")
+    
+>       assert not issues, (
+            "\n".join(issues)
+            + f"\nCaptured SQL ({sql_count}):\n"
+            + "\n".join(f"  {index + 1}. {statement[:260]}" for index, statement in enumerate(sql_statements[:20]))
+        )
+E       AssertionError: GET /api/batches/ issued 13 SQL queries (limit 6)
+E         Captured SQL (13):
+E           1. SELECT "django_session"."session_key", "django_session"."session_data", "django_session"."expire_date" FROM "django_session" WHERE ("django_session"."expire_date" > '2026-12-28 17:23:51.231622+00:00'::timestamptz AND "django_session"."session_key" = '7rij2nz90
+E           2. SELECT "auth_user"."id", "auth_user"."password", "auth_user"."last_login", "auth_user"."is_superuser", "auth_user"."username", "auth_user"."first_name", "auth_user"."last_name", "auth_user"."email", "auth_user"."is_staff", "auth_user"."is_active", "auth_user".
+E           3. SELECT "claims_profile"."id", "claims_profile"."user_id", "claims_profile"."role", "claims_profile"."organization_id" FROM "claims_profile" WHERE "claims_profile"."user_id" = 3 LIMIT 21
+E           4. SELECT "claims_batch"."id", "claims_batch"."code", "claims_batch"."name", "claims_batch"."quota_cents", "claims_batch"."is_active" FROM "claims_batch" ORDER BY "claims_batch"."id" ASC
+E           5. SELECT "claims_claim"."amount" FROM "claims_claim" WHERE ("claims_claim"."batch_id" = 1 AND "claims_claim"."status" IN ('submitted', 'approved', 'paid')) ORDER BY "claims_claim"."id" ASC
+E           6. SELECT "claims_claim"."amount" FROM "claims_claim" WHERE ("claims_claim"."batch_id" = 2 AND "claims_claim"."status" IN ('submitted', 'approved', 'paid')) ORDER BY "claims_claim"."id" ASC
+E           7. SELECT "claims_claim"."amount" FROM "claims_claim" WHERE ("claims_claim"."batch_id" = 3 AND "claims_claim"."status" IN ('submitted', 'approved', 'paid')) ORDER BY "claims_claim"."id" ASC
+E           8. SELECT "claims_claim"."amount" FROM "claims_claim" WHERE ("claims_claim"."batch_id" = 4 AND "claims_claim"."status" IN ('submitted', 'approved', 'paid')) ORDER BY "claims_claim"."id" ASC
+E           9. SELECT "claims_claim"."amount" FROM "claims_claim" WHERE ("claims_claim"."batch_id" = 5 AND "claims_claim"."status" IN ('submitted', 'approved', 'paid')) ORDER BY "claims_claim"."id" ASC
+E           10. SELECT "claims_claim"."amount" FROM "claims_claim" WHERE ("claims_claim"."batch_id" = 6 AND "claims_claim"."status" IN ('submitted', 'approved', 'paid')) ORDER BY "claims_claim"."id" ASC
+E           11. SELECT "claims_claim"."amount" FROM "claims_claim" WHERE ("claims_claim"."batch_id" = 7 AND "claims_claim"."status" IN ('submitted', 'approved', 'paid')) ORDER BY "claims_claim"."id" ASC
+E           12. SELECT "claims_claim"."amount" FROM "claims_claim" WHERE ("claims_claim"."batch_id" = 8 AND "claims_claim"."status" IN ('submitted', 'approved', 'paid')) ORDER BY "claims_claim"."id" ASC
+E           13. SELECT "claims_claim"."amount" FROM "claims_claim" WHERE ("claims_claim"."batch_id" = 52 AND "claims_claim"."status" IN ('submitted', 'approved', 'paid')) ORDER BY "claims_claim"."id" ASC
+E       assert not ['GET /api/batches/ issued 13 SQL queries (limit 6)']
+
+verifier/tests/test_query_bounds.py:210: AssertionError
+_ test_stale_review_page_shows_conflict_and_preserves_note_focus[desktop-1280x800] _
+
+mara = <support.ApiClient object at 0x7f0611a67920>
+dana = <support.ApiClient object at 0x7f061152d580>
+make_batch = <function make_batch.<locals>._make at 0x7f06108ec540>
+viewport = (1280, 800)
+
+    @pytest.mark.parametrize("viewport", VIEWPORTS)
+    def test_stale_review_page_shows_conflict_and_preserves_note_focus(
+        mara, dana, make_batch, viewport
+    ):
+        from playwright.sync_api import sync_playwright
+    
+        width, height = viewport
+        batch_id = make_batch(quota_cents=10000)
+        claim = V.create_claim_ok(
+            dana, batch_id, unit_price="10.000", quantity=1,
+            animal_name="UI Conflict " + uuid.uuid4().hex[:8],
+        )
+        claim_id = claim["id"]
+        submit = V.submit_claim(dana, claim_id)
+        assert submit.status_code == 200, submit.text[:500]
+    
+        current = V.get_claim_ok(mara, claim_id)
+        assert current["status"] == "submitted"
+        old_version = current["version"]
+        old_note = "需补充免疫记录-" + uuid.uuid4().hex[:12]
+        concurrent_note = "另一位审核员已驳回"
+    
+        launch_kwargs = {"headless": True}
+        executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+        if executable:
+            launch_kwargs["executable_path"] = executable
+    
+        with sync_playwright() as playwright:
+            try:
+                browser = playwright.chromium.launch(**launch_kwargs)
+            except Exception as exc:  # noqa: BLE001
+                pytest.fail(f"Playwright Chromium could not be launched: {exc}")
+            context = None
+            try:
+                context = browser.new_context(viewport={"width": width, "height": height})
+                page = context.new_page()
+                page.set_default_timeout(15000)
+    
+                # Real browser login as reviewer mara.
+                page.goto(V.BASE_URL + "/accounts/login/", wait_until="domcontentloaded")
+                page.fill('input[name="username"]', "mara")
+                page.fill('input[name="password"]', "mendpaw-demo")
+                page.locator('button[type="submit"], input[type="submit"]').first.click()
+                page.wait_for_load_state("load")
+                page.goto(V.BASE_URL + "/review/", wait_until="domcontentloaded")
+                assert "/accounts/login/" not in page.url, "browser login did not succeed"
+    
+                note_locator = page.locator(f"#review-note-{claim_id}")
+                note_locator.wait_for(state="visible", timeout=15000)
+                form = note_locator.locator("xpath=ancestor::form[1]")
+                version_input = form.locator('input[name="version"]')
+                initial_version_value = (
+                    version_input.input_value() if version_input.count() == 1 else None
+                )
+                approve_button = form.locator('[name="decision"][value="approved"]')
+                reject_button = form.locator('[name="decision"][value="rejected"]')
+                assert approve_button.count() == 1, "review form needs exactly one approve button"
+                assert reject_button.count() == 1, "review form needs exactly one reject button"
+                assert note_locator.get_attribute("name") == "note"
+    
+                # Type into the old page, then let an independent reviewer session
+                # reject the claim while this page is still open.
+                note_locator.fill(old_note)
+                api_response = V.review_claim(
+                    mara, claim_id, "rejected", old_version, note=concurrent_note
+                )
+                assert api_response.status_code == 200, api_response.text[:500]
+                rejected = api_response.json()
+                assert rejected["status"] == "rejected"
+                assert rejected["review_note"] == concurrent_note
+                concurrent_version = rejected["version"]
+    
+                # Submit the now-stale old page with the approve decision.
+                with page.expect_response(
+                    lambda response: (
+                        response.request.method == "POST"
+                        and urlparse(response.url).path == f"/review/{claim_id}/"
+                    ),
+                    timeout=20000,
+                ) as response_info:
+                    approve_button.first.click()
+                response = response_info.value
+>               assert response.status == 409, (
+                    f"stale review form POST must return HTTP 409, got {response.status}"
+                )
+E               AssertionError: stale review form POST must return HTTP 409, got 302
+E               assert 302 == 409
+E                +  where 302 = <Response url='http://web:8000/review/80/' request=<Request url='http://web:8000/review/80/' method='POST'>>.status
+
+verifier/tests/test_review_ui.py:117: AssertionError
+_ test_stale_review_page_shows_conflict_and_preserves_note_focus[mobile-390x844] _
+
+mara = <support.ApiClient object at 0x7f0611a67920>
+dana = <support.ApiClient object at 0x7f061152d580>
+make_batch = <function make_batch.<locals>._make at 0x7f06101c4b80>
+viewport = (390, 844)
+
+    @pytest.mark.parametrize("viewport", VIEWPORTS)
+    def test_stale_review_page_shows_conflict_and_preserves_note_focus(
+        mara, dana, make_batch, viewport
+    ):
+        from playwright.sync_api import sync_playwright
+    
+        width, height = viewport
+        batch_id = make_batch(quota_cents=10000)
+        claim = V.create_claim_ok(
+            dana, batch_id, unit_price="10.000", quantity=1,
+            animal_name="UI Conflict " + uuid.uuid4().hex[:8],
+        )
+        claim_id = claim["id"]
+        submit = V.submit_claim(dana, claim_id)
+        assert submit.status_code == 200, submit.text[:500]
+    
+        current = V.get_claim_ok(mara, claim_id)
+        assert current["status"] == "submitted"
+        old_version = current["version"]
+        old_note = "需补充免疫记录-" + uuid.uuid4().hex[:12]
+        concurrent_note = "另一位审核员已驳回"
+    
+        launch_kwargs = {"headless": True}
+        executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+        if executable:
+            launch_kwargs["executable_path"] = executable
+    
+        with sync_playwright() as playwright:
+            try:
+                browser = playwright.chromium.launch(**launch_kwargs)
+            except Exception as exc:  # noqa: BLE001
+                pytest.fail(f"Playwright Chromium could not be launched: {exc}")
+            context = None
+            try:
+                context = browser.new_context(viewport={"width": width, "height": height})
+                page = context.new_page()
+                page.set_default_timeout(15000)
+    
+                # Real browser login as reviewer mara.
+                page.goto(V.BASE_URL + "/accounts/login/", wait_until="domcontentloaded")
+                page.fill('input[name="username"]', "mara")
+                page.fill('input[name="password"]', "mendpaw-demo")
+                page.locator('button[type="submit"], input[type="submit"]').first.click()
+                page.wait_for_load_state("load")
+                page.goto(V.BASE_URL + "/review/", wait_until="domcontentloaded")
+                assert "/accounts/login/" not in page.url, "browser login did not succeed"
+    
+                note_locator = page.locator(f"#review-note-{claim_id}")
+                note_locator.wait_for(state="visible", timeout=15000)
+                form = note_locator.locator("xpath=ancestor::form[1]")
+                version_input = form.locator('input[name="version"]')
+                initial_version_value = (
+                    version_input.input_value() if version_input.count() == 1 else None
+                )
+                approve_button = form.locator('[name="decision"][value="approved"]')
+                reject_button = form.locator('[name="decision"][value="rejected"]')
+                assert approve_button.count() == 1, "review form needs exactly one approve button"
+                assert reject_button.count() == 1, "review form needs exactly one reject button"
+                assert note_locator.get_attribute("name") == "note"
+    
+                # Type into the old page, then let an independent reviewer session
+                # reject the claim while this page is still open.
+                note_locator.fill(old_note)
+                api_response = V.review_claim(
+                    mara, claim_id, "rejected", old_version, note=concurrent_note
+                )
+                assert api_response.status_code == 200, api_response.text[:500]
+                rejected = api_response.json()
+                assert rejected["status"] == "rejected"
+                assert rejected["review_note"] == concurrent_note
+                concurrent_version = rejected["version"]
+    
+                # Submit the now-stale old page with the approve decision.
+                with page.expect_response(
+                    lambda response: (
+                        response.request.method == "POST"
+                        and urlparse(response.url).path == f"/review/{claim_id}/"
+                    ),
+                    timeout=20000,
+                ) as response_info:
+                    approve_button.first.click()
+                response = response_info.value
+>               assert response.status == 409, (
+                    f"stale review form POST must return HTTP 409, got {response.status}"
+                )
+E               AssertionError: stale review form POST must return HTTP 409, got 302
+E               assert 302 == 409
+E                +  where 302 = <Response url='http://web:8000/review/81/' request=<Request url='http://web:8000/review/81/' method='POST'>>.status
+
+verifier/tests/test_review_ui.py:117: AssertionError
+=============================== warnings summary ===============================
+verifier/tests/test_query_bounds.py::test_claims_list_paginates_and_uses_bounded_sql
+verifier/tests/test_query_bounds.py::test_batches_list_uses_bounded_sql_and_consistent_totals
+  /usr/local/lib/python3.12/site-packages/django/core/handlers/base.py:61: UserWarning: No directory at: /tmp/mendpaw-static/
+    mw_instance = middleware(adapted_handler)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED verifier/tests/test_concurrency.py::test_row_lock_interleaving_prevents_quota_overrun
+FAILED verifier/tests/test_concurrency.py::test_parallel_pressure_six_threads_exactly_fill_three_thousand
+FAILED verifier/tests/test_migration.py::test_legacy_float_rows_and_ledger_are_migrated_and_constrained
+FAILED verifier/tests/test_money_ledger.py::test_round_half_up_samples_api_and_db[1.005x1]
+FAILED verifier/tests/test_money_ledger.py::test_round_half_up_samples_api_and_db[2.675x1]
+FAILED verifier/tests/test_money_ledger.py::test_numeric_column_types_and_version_column
+FAILED verifier/tests/test_money_ledger.py::test_submit_writes_exactly_one_negative_reserve
+FAILED verifier/tests/test_money_ledger.py::test_reject_writes_one_positive_release_and_balances_batch
+FAILED verifier/tests/test_money_ledger.py::test_approved_and_paid_do_not_release_reserve
+FAILED verifier/tests/test_money_ledger.py::test_cancel_occupied_claim_writes_release_once_and_repeat_is_idempotent
+FAILED verifier/tests/test_money_ledger.py::test_paid_cancel_conflict_changes_nothing
+FAILED verifier/tests/test_money_ledger.py::test_batch_usage_counts_only_occupied_statuses_and_matches_db
+FAILED verifier/tests/test_permissions_versions.py::test_cross_clinic_read_submit_cancel_returns_404
+FAILED verifier/tests/test_permissions_versions.py::test_review_on_draft_returns_409_invalid_transition
+FAILED verifier/tests/test_permissions_versions.py::test_pay_on_submitted_returns_409_invalid_transition
+FAILED verifier/tests/test_permissions_versions.py::test_reject_releases_once_and_increments_version
+FAILED verifier/tests/test_permissions_versions.py::test_pay_after_reject_returns_409_invalid_transition
+FAILED verifier/tests/test_permissions_versions.py::test_stale_review_version_returns_conflict_and_keeps_data
+FAILED verifier/tests/test_permissions_versions.py::test_stale_pay_version_returns_conflict_and_keeps_data
+FAILED verifier/tests/test_permissions_versions.py::test_version_increments_on_valid_transitions_and_not_on_idempotent_actions
+FAILED verifier/tests/test_permissions_versions.py::test_concurrent_review_with_same_version_only_one_succeeds
+FAILED verifier/tests/test_query_bounds.py::test_claims_list_paginates_and_uses_bounded_sql
+FAILED verifier/tests/test_query_bounds.py::test_batches_list_uses_bounded_sql_and_consistent_totals
+FAILED verifier/tests/test_review_ui.py::test_stale_review_page_shows_conflict_and_preserves_note_focus[desktop-1280x800]
+FAILED verifier/tests/test_review_ui.py::test_stale_review_page_shows_conflict_and_preserves_note_focus[mobile-390x844]
+25 failed, 20 passed, 2 warnings in 63.11s (0:01:03)
+
+exit_code: 1
+

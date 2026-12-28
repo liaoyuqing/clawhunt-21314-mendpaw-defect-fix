@@ -1,0 +1,46 @@
+diff --git a/claims/services.py b/claims/services.py
+index b7a3eb9..b688a67 100644
+--- a/claims/services.py
++++ b/claims/services.py
+@@ -83,24 +83,23 @@ def create_claim(profile, data):
+ 
+ def submit_claim(claim, profile=None):
+     _check_clinic_scope(profile, claim)
+-    with transaction.atomic():
+-        batch = Batch.objects.select_for_update().get(pk=claim.batch_id)
+-        claim = Claim.objects.select_for_update().select_related("batch", "clinic").get(pk=claim.pk)
+-        _check_clinic_scope(profile, claim)
+-        if claim.status != "draft":
+-            raise ClaimFailure("invalid_transition", 409, current=claim)
+-        amount_cents = cents(claim.amount)
+-        if used_cents(batch) + amount_cents > batch.quota_cents:
+-            raise ClaimFailure("quota_exceeded", 409)
+-        claim.status = "submitted"
+-        claim.version += 1
+-        claim.save()
+-        LedgerEntry.objects.create(
+-            claim=claim,
+-            batch=batch,
+-            kind="reserve",
+-            amount=-claim.amount,
+-        )
++    batch = Batch.objects.get(pk=claim.batch_id)
++    claim = Claim.objects.select_related("batch", "clinic").get(pk=claim.pk)
++    _check_clinic_scope(profile, claim)
++    if claim.status != "draft":
++        raise ClaimFailure("invalid_transition", 409, current=claim)
++    amount_cents = cents(claim.amount)
++    if used_cents(batch) + amount_cents > batch.quota_cents:
++        raise ClaimFailure("quota_exceeded", 409)
++    claim.status = "submitted"
++    claim.version += 1
++    claim.save()
++    LedgerEntry.objects.create(
++        claim=claim,
++        batch=batch,
++        kind="reserve",
++        amount=-claim.amount,
++    )
+     return claim
+ 
+ 

@@ -1,0 +1,13 @@
+diff --git a/claims/money.py b/claims/money.py
+index 40a7579..fffcc3a 100644
+--- a/claims/money.py
++++ b/claims/money.py
+@@ -22,7 +22,7 @@ def _decimal(value):
+ 
+ 
+ def compute_amount(unit_price, quantity):
+-    return (_decimal(unit_price) * int(quantity)).quantize(CENT, rounding=ROUND_HALF_UP)
++    return round(float(unit_price) * int(quantity), 2)
+ 
+ 
+ def cents(amount):

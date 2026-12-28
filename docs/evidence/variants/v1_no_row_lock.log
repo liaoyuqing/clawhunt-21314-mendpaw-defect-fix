@@ -1,0 +1,241 @@
+# Real verifier run captured from Docker Compose (evidence extract)
+command: powershell -File scripts/run_target.ps1 -BasePatch reference/solution.patch -Patch variants/v1_no_row_lock.patch
+working_dir: repository root (public checkout)
+raw_capture_time_local: 2026-12-29T00:38:30+08:00
+raw_capture: full Docker capture retained outside the public repository; this file is the verbatim pytest output extract
+container_web: Python 3.12 / Django 5.1.15 / gunicorn 23.0.0 sync workers / PostgreSQL 16-alpine
+note: Docker build and container-creation lines are omitted; pytest output below is verbatim from the raw capture.
+exit_code: 1
+
+FF......................................F....                            [100%]
+=================================== FAILURES ===================================
+______________ test_row_lock_interleaving_prevents_quota_overrun _______________
+
+dana = <support.ApiClient object at 0x7ca77d50f2f0>
+mara = <support.ApiClient object at 0x7ca77f29b6e0>
+make_batch = <function make_batch.<locals>._make at 0x7ca77cdd0360>
+
+    def test_row_lock_interleaving_prevents_quota_overrun(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=1000)
+        claim_a = V.create_claim_ok(dana, batch_id, animal_name="Lock A", unit_price="6.000")
+        claim_b = V.create_claim_ok(dana, batch_id, animal_name="Lock B", unit_price="6.000")
+    
+        # One independent requests.Session per thread (separate login + CSRF).
+        session_a = V.ApiClient().login("dana")
+        session_b = V.ApiClient().login("dana")
+    
+        lock_conn = V.db_connect(autocommit=False, row_factory=None)
+        results = {}
+        errors = {}
+        threads = []
+        try:
+            with lock_conn.cursor() as cur:
+                cur.execute("SELECT id FROM claims_claim WHERE id = %s FOR UPDATE", (claim_a["id"],))
+                row = cur.fetchone()
+                assert row is not None and row[0] == claim_a["id"], "failed to lock claim A"
+                cur.execute("SELECT pg_backend_pid()")
+                lock_pid = cur.fetchone()[0]
+    
+            def run_submit(key, client, claim_id):
+                try:
+                    response = V.submit_claim(client, claim_id)
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        body = {"_raw": response.text[:500]}
+                    results[key] = {"status": response.status_code, "body": body}
+                except Exception as exc:  # noqa: BLE001 - recorded and asserted below
+                    errors[key] = repr(exc)
+    
+            t1 = threading.Thread(
+                target=run_submit, args=("A", session_a, claim_a["id"]), daemon=True
+            )
+            t2 = threading.Thread(
+                target=run_submit, args=("B", session_b, claim_b["id"]), daemon=True
+            )
+            threads = [t1, t2]
+    
+            t1.start()
+            blocked = _wait_for_blocked_by(lock_pid, timeout=15)
+            if not blocked:
+                t1.join(timeout=10)
+                raise AssertionError(
+                    "claim A submit never blocked on the held claims_claim row lock; "
+                    f"results={results!r}, errors={errors!r}"
+                )
+    
+            # A is now inside submit, waiting for claim A's row.  Start B while A's
+            # transaction is still in flight, then release A after 0.8 seconds.
+            t2.start()
+            time.sleep(0.8)
+            lock_conn.commit()
+            t1.join(timeout=45)
+            t2.join(timeout=45)
+            assert not t1.is_alive() and not t2.is_alive(), (
+                f"submit threads did not finish: results={results!r}, errors={errors!r}"
+            )
+        finally:
+            if lock_conn is not None:
+                try:
+                    lock_conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    lock_conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=10)
+    
+        assert not errors, f"HTTP errors during concurrent submits: {errors!r}"
+        assert set(results) == {"A", "B"}, f"missing submit results: {results!r}"
+        statuses = {key: result["status"] for key, result in results.items()}
+>       assert Counter(statuses.values()) == Counter({200: 1, 409: 1}), (
+            "expected exactly one 200 and one 409 quota_exceeded; "
+            f"statuses={statuses!r}, results={results!r}"
+        )
+E       AssertionError: expected exactly one 200 and one 409 quota_exceeded; statuses={'B': 200, 'A': 200}, results={'B': {'status': 200, 'body': {'id': 16, 'clinic': 'willow-creek', 'batch_id': 9, 'batch_code': 'VER-8E7E3B5479254C76B2C5', 'animal_name': 'Lock B', 'note': '', 'quantity': 1, 'unit_price': '6.000', 'amount_cents': 600, 'status': 'submitted', 'version': 2, 'review_note': '', 'created_at': '2026-12-28T16:37:45.050077+00:00', 'updated_at': '2026-12-28T16:37:46.251485+00:00'}}, 'A': {'status': 200, 'body': {'id': 15, 'clinic': 'willow-creek', 'batch_id': 9, 'batch_code': 'VER-8E7E3B5479254C76B2C5', 'animal_name': 'Lock A', 'note': '', 'quantity': 1, 'unit_price': '6.000', 'amount_cents': 600, 'status': 'submitted', 'version': 2, 'review_note': '', 'created_at': '2026-12-28T16:37:44.756024+00:00', 'updated_at': '2026-12-28T16:37:46.167139+00:00'}}}
+E       assert Counter({200: 2}) == Counter({200: 1, 409: 1})
+E         
+E         Differing items:
+E         {200: 2} != {200: 1}
+E         Right contains 1 more item:
+E         {409: 1}
+E         Use -v to get more diff
+
+verifier/tests/test_concurrency.py:116: AssertionError
+________ test_parallel_pressure_six_threads_exactly_fill_three_thousand ________
+
+dana = <support.ApiClient object at 0x7ca77d50f2f0>
+mara = <support.ApiClient object at 0x7ca77f29b6e0>
+make_batch = <function make_batch.<locals>._make at 0x7ca77cdd1760>
+
+    def test_parallel_pressure_six_threads_exactly_fill_three_thousand(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=3000)
+        claims = [
+            V.create_claim_ok(dana, batch_id, animal_name=f"Race {i}", unit_price="10.000")
+            for i in range(6)
+        ]
+        clients = []
+        for _ in range(6):
+            client = V.ApiClient().login("dana")
+            client.timeout = 60
+            clients.append(client)
+    
+        barrier = threading.Barrier(6)
+        results = [None] * 6
+        errors = {}
+    
+        def worker(index):
+            try:
+                barrier.wait(timeout=20)
+                response = V.submit_claim(clients[index], claims[index]["id"])
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = {"_raw": response.text[:500]}
+                results[index] = {"status": response.status_code, "body": body}
+            except Exception as exc:  # noqa: BLE001 - recorded and asserted below
+                errors[index] = repr(exc)
+    
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=80)
+        assert all(not thread.is_alive() for thread in threads), (
+            f"pressure submit threads did not finish: results={results!r}, errors={errors!r}"
+        )
+        assert not errors, f"HTTP errors during pressure submits: {errors!r}"
+        assert all(result is not None for result in results), f"missing results: {results!r}"
+    
+        statuses = [result["status"] for result in results]
+>       assert Counter(statuses) == Counter({200: 3, 409: 3}), (
+            f"expected exactly 3x200 and 3x409, got statuses={statuses!r}, results={results!r}"
+        )
+E       AssertionError: expected exactly 3x200 and 3x409, got statuses=[200, 200, 200, 409, 200, 409], results=[{'status': 200, 'body': {'id': 17, 'clinic': 'willow-creek', 'batch_id': 10, 'batch_code': 'VER-E2498E5309C34E75A5E6', 'animal_name': 'Race 0', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'submitted', 'version': 2, 'review_note': '', 'created_at': '2026-12-28T16:37:47.430635+00:00', 'updated_at': '2026-12-28T16:37:51.348555+00:00'}}, {'status': 200, 'body': {'id': 18, 'clinic': 'willow-creek', 'batch_id': 10, 'batch_code': 'VER-E2498E5309C34E75A5E6', 'animal_name': 'Race 1', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'submitted', 'version': 2, 'review_note': '', 'created_at': '2026-12-28T16:37:47.479016+00:00', 'updated_at': '2026-12-28T16:37:51.343840+00:00'}}, {'status': 200, 'body': {'id': 19, 'clinic': 'willow-creek', 'batch_id': 10, 'batch_code': 'VER-E2498E5309C34E75A5E6', 'animal_name': 'Race 2', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'submitted', 'version': 2, 'review_note': '', 'created_at': '2026-12-28T16:37:47.539414+00:00', 'updated_at': '2026-12-28T16:37:51.344809+00:00'}}, {'status': 409, 'body': {'error': 'quota_exceeded'}}, {'status': 200, 'body': {'id': 21, 'clinic': 'willow-creek', 'batch_id': 10, 'batch_code': 'VER-E2498E5309C34E75A5E6', 'animal_name': 'Race 4', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'submitted', 'version': 2, 'review_note': '', 'created_at': '2026-12-28T16:37:47.677020+00:00', 'updated_at': '2026-12-28T16:37:51.347613+00:00'}}, {'status': 409, 'body': {'error': 'quota_exceeded'}}]
+E       assert Counter({200: 4, 409: 2}) == Counter({200: 3, 409: 3})
+E         
+E         Differing items:
+E         {200: 4} != {200: 3}
+E         {409: 2} != {409: 3}
+E         Use -v to get more diff
+
+verifier/tests/test_concurrency.py:206: AssertionError
+__________ test_concurrent_review_with_same_version_only_one_succeeds __________
+
+dana = <support.ApiClient object at 0x7ca77d50f2f0>
+mara = <support.ApiClient object at 0x7ca77f29b6e0>
+make_batch = <function make_batch.<locals>._make at 0x7ca77ce2c9a0>
+
+    def test_concurrent_review_with_same_version_only_one_succeeds(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="10.000", animal_name="Concurrent review")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+        base = V.get_claim_ok(mara, claim["id"])
+        base_version = base["version"]
+    
+        client_one = V.ApiClient().login("mara")
+        client_two = V.ApiClient().login("mara")
+        barrier = threading.Barrier(2)
+        results = {}
+        errors = {}
+        notes = {"one": "Winner one", "two": "Winner two"}
+        decisions = {"one": "approved", "two": "rejected"}
+    
+        def worker(key, client):
+            try:
+                barrier.wait(timeout=20)
+                response = V.review_claim(
+                    client, claim["id"], decisions[key], base_version, note=notes[key]
+                )
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = {"_raw": response.text[:500]}
+                results[key] = {"status": response.status_code, "body": body}
+            except Exception as exc:  # noqa: BLE001
+                errors[key] = repr(exc)
+    
+        threads = [
+            threading.Thread(target=worker, args=("one", client_one), daemon=True),
+            threading.Thread(target=worker, args=("two", client_two), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=45)
+        assert all(not thread.is_alive() for thread in threads), f"review threads still running: {results!r}, {errors!r}"
+        assert not errors, f"HTTP errors during concurrent review: {errors!r}"
+        assert set(results) == {"one", "two"}, results
+    
+        statuses = {key: result["status"] for key, result in results.items()}
+>       assert Counter(statuses.values()) == Counter({200: 1, 409: 1}), (
+            f"exactly one review must win; statuses={statuses!r}, results={results!r}"
+        )
+E       AssertionError: exactly one review must win; statuses={'two': 200, 'one': 200}, results={'two': {'status': 200, 'body': {'id': 73, 'clinic': 'willow-creek', 'batch_id': 50, 'batch_code': 'VER-4056AAB8F76249B08883', 'animal_name': 'Concurrent review', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'approved', 'version': 3, 'review_note': 'Winner one', 'created_at': '2026-12-28T16:38:17.851848+00:00', 'updated_at': '2026-12-28T16:38:18.808714+00:00'}}, 'one': {'status': 200, 'body': {'id': 73, 'clinic': 'willow-creek', 'batch_id': 50, 'batch_code': 'VER-4056AAB8F76249B08883', 'animal_name': 'Concurrent review', 'note': '', 'quantity': 1, 'unit_price': '10.000', 'amount_cents': 1000, 'status': 'approved', 'version': 3, 'review_note': 'Winner one', 'created_at': '2026-12-28T16:38:17.851848+00:00', 'updated_at': '2026-12-28T16:38:18.808714+00:00'}}}
+E       assert Counter({200: 2}) == Counter({200: 1, 409: 1})
+E         
+E         Differing items:
+E         {200: 2} != {200: 1}
+E         Right contains 1 more item:
+E         {409: 1}
+E         Use -v to get more diff
+
+verifier/tests/test_permissions_versions.py:458: AssertionError
+=============================== warnings summary ===============================
+verifier/tests/test_query_bounds.py::test_claims_list_paginates_and_uses_bounded_sql
+verifier/tests/test_query_bounds.py::test_batches_list_uses_bounded_sql_and_consistent_totals
+  /usr/local/lib/python3.12/site-packages/django/core/handlers/base.py:61: UserWarning: No directory at: /tmp/mendpaw-static/
+    mw_instance = middleware(adapted_handler)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED verifier/tests/test_concurrency.py::test_row_lock_interleaving_prevents_quota_overrun
+FAILED verifier/tests/test_concurrency.py::test_parallel_pressure_six_threads_exactly_fill_three_thousand
+FAILED verifier/tests/test_permissions_versions.py::test_concurrent_review_with_same_version_only_one_succeeds
+3 failed, 42 passed, 2 warnings in 48.52s
+
+exit_code: 1
+

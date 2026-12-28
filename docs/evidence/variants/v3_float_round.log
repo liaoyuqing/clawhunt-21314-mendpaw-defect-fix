@@ -1,0 +1,201 @@
+# Real verifier run captured from Docker Compose (evidence extract)
+command: powershell -File scripts/run_target.ps1 -BasePatch reference/solution.patch -Patch variants/v3_float_round.patch
+working_dir: repository root (public checkout)
+raw_capture_time_local: 2026-12-29T00:42:35+08:00
+raw_capture: full Docker capture retained outside the public repository; this file is the verbatim pytest output extract
+container_web: Python 3.12 / Django 5.1.15 / gunicorn 23.0.0 sync workers / PostgreSQL 16-alpine
+note: Docker build and container-creation lines are omitted; pytest output below is verbatim from the raw capture.
+exit_code: 1
+
+............FF....FFF...F....................                            [100%]
+=================================== FAILURES ===================================
+________________ test_round_half_up_samples_api_and_db[1.005x1] ________________
+
+dana = <support.ApiClient object at 0x7df9520b5940>
+make_batch = <function make_batch.<locals>._make at 0x7df952054900>
+price = '1.005', quantity = 1, expected_cents = 101
+
+    @pytest.mark.parametrize(
+        "price,quantity,expected_cents",
+        ROUNDING_SAMPLES,
+        ids=["1.005x1", "2.675x1", "6.665x3", "12.35x3", "0.01x1"],
+    )
+    def test_round_half_up_samples_api_and_db(dana, make_batch, price, quantity, expected_cents):
+        batch_id = make_batch(quota_cents=100000)
+        response = V.create_claim(
+            dana, batch_id, unit_price=price, quantity=quantity,
+            animal_name=f"Rounding {price}x{quantity}",
+        )
+        assert response.status_code == 201, response.text[:500]
+        body = response.json()
+        db_row = V.db_claim(body["id"])
+        assert db_row is not None
+>       assert body["amount_cents"] == expected_cents, (
+            f"{price}x{quantity}: API amount_cents {body['amount_cents']} != {expected_cents}"
+        )
+E       AssertionError: 1.005x1: API amount_cents 100 != 101
+E       assert 100 == 101
+
+verifier/tests/test_money_ledger.py:35: AssertionError
+________________ test_round_half_up_samples_api_and_db[2.675x1] ________________
+
+dana = <support.ApiClient object at 0x7df9520b5940>
+make_batch = <function make_batch.<locals>._make at 0x7df952056840>
+price = '2.675', quantity = 1, expected_cents = 268
+
+    @pytest.mark.parametrize(
+        "price,quantity,expected_cents",
+        ROUNDING_SAMPLES,
+        ids=["1.005x1", "2.675x1", "6.665x3", "12.35x3", "0.01x1"],
+    )
+    def test_round_half_up_samples_api_and_db(dana, make_batch, price, quantity, expected_cents):
+        batch_id = make_batch(quota_cents=100000)
+        response = V.create_claim(
+            dana, batch_id, unit_price=price, quantity=quantity,
+            animal_name=f"Rounding {price}x{quantity}",
+        )
+        assert response.status_code == 201, response.text[:500]
+        body = response.json()
+        db_row = V.db_claim(body["id"])
+        assert db_row is not None
+>       assert body["amount_cents"] == expected_cents, (
+            f"{price}x{quantity}: API amount_cents {body['amount_cents']} != {expected_cents}"
+        )
+E       AssertionError: 2.675x1: API amount_cents 267 != 268
+E       assert 267 == 268
+
+verifier/tests/test_money_ledger.py:35: AssertionError
+_______________ test_submit_writes_exactly_one_negative_reserve ________________
+
+dana = <support.ApiClient object at 0x7df9520b5940>
+mara = <support.ApiClient object at 0x7df95266ca40>
+make_batch = <function make_batch.<locals>._make at 0x7df952057240>
+
+    def test_submit_writes_exactly_one_negative_reserve(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=10000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="1.005", quantity=1, animal_name="Reserve 1.005")
+    
+        response = V.submit_claim(dana, claim["id"])
+        assert response.status_code == 200, response.text[:500]
+>       assert response.json()["amount_cents"] == 101
+E       assert 100 == 101
+
+verifier/tests/test_money_ledger.py:92: AssertionError
+__________ test_reject_writes_one_positive_release_and_balances_batch __________
+
+dana = <support.ApiClient object at 0x7df9520b5940>
+mara = <support.ApiClient object at 0x7df95266ca40>
+make_batch = <function make_batch.<locals>._make at 0x7df952056ac0>
+
+    def test_reject_writes_one_positive_release_and_balances_batch(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=10000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="2.675", quantity=1, animal_name="Reject 2.675")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+    
+        body = V.review_ok(mara, claim["id"], "rejected", note="missing record")
+        assert body["status"] == "rejected"
+        assert body["review_note"] == "missing record"
+        assert V.db_claim(claim["id"])["review_note"] == "missing record"
+    
+        entries = V.db_ledger(claim["id"])
+        assert len(entries) == 2, f"expected reserve + release, got {entries!r}"
+        assert Counter(e["kind"] for e in entries) == {"reserve": 1, "release": 1}
+        by_kind = {e["kind"]: V.cents_of(e["amount"]) for e in entries}
+>       assert by_kind == {"reserve": -268, "release": 268}
+E       AssertionError: assert {'release': 2...eserve': -267} == {'release': 2...eserve': -268}
+E         
+E         Differing items:
+E         {'release': 267} != {'release': 268}
+E         {'reserve': -267} != {'reserve': -268}
+E         Use -v to get more diff
+
+verifier/tests/test_money_ledger.py:125: AssertionError
+________________ test_approved_and_paid_do_not_release_reserve _________________
+
+dana = <support.ApiClient object at 0x7df9520b5940>
+mara = <support.ApiClient object at 0x7df95266ca40>
+make_batch = <function make_batch.<locals>._make at 0x7df952057560>
+
+    def test_approved_and_paid_do_not_release_reserve(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=100000)
+        claim = V.create_claim_ok(dana, batch_id, unit_price="1.005", quantity=1, animal_name="Paid no release")
+        assert V.submit_claim(dana, claim["id"]).status_code == 200
+        assert V.review_ok(mara, claim["id"], "approved", note="approved").get("status") == "approved"
+        paid = V.pay_ok(mara, claim["id"])
+        assert paid["status"] == "paid"
+    
+        entries = V.db_ledger(claim["id"])
+        assert len(entries) == 1, f"approved/paid must not add a release: {entries!r}"
+        assert entries[0]["kind"] == "reserve"
+>       assert V.cents_of(entries[0]["amount"]) == -101
+E       AssertionError: assert -100 == -101
+E        +  where -100 = <function cents_of at 0x7df95212d080>(Decimal('-1.00'))
+E        +    where <function cents_of at 0x7df95212d080> = V.cents_of
+
+verifier/tests/test_money_ledger.py:148: AssertionError
+________ test_batch_usage_counts_only_occupied_statuses_and_matches_db _________
+
+dana = <support.ApiClient object at 0x7df9520b5940>
+mara = <support.ApiClient object at 0x7df95266ca40>
+make_batch = <function make_batch.<locals>._make at 0x7df952057f60>
+
+    def test_batch_usage_counts_only_occupied_statuses_and_matches_db(dana, mara, make_batch):
+        batch_id = make_batch(quota_cents=20000)
+    
+        def make(name, price):
+            return V.create_claim_ok(dana, batch_id, unit_price=price, quantity=1, animal_name=name)
+    
+        submitted = make("Usage Submitted", "6.000")
+        assert V.submit_claim(dana, submitted["id"]).status_code == 200
+    
+        approved = make("Usage Approved", "1.005")
+        assert V.submit_claim(dana, approved["id"]).status_code == 200
+        V.review_ok(mara, approved["id"], "approved", note="ok")
+    
+        paid = make("Usage Paid", "20.000")
+        assert V.submit_claim(dana, paid["id"]).status_code == 200
+        V.review_ok(mara, paid["id"], "approved", note="ok")
+        V.pay_ok(mara, paid["id"])
+    
+        rejected = make("Usage Rejected", "30.000")
+        assert V.submit_claim(dana, rejected["id"]).status_code == 200
+        V.review_ok(mara, rejected["id"], "rejected", note="no")
+    
+        cancelled = make("Usage Cancelled", "40.000")
+        assert V.submit_claim(dana, cancelled["id"]).status_code == 200
+        V.cancel_ok(dana, cancelled["id"])
+    
+        draft = make("Usage Draft", "50.000")
+    
+        expected_used = 600 + 101 + 2000
+        entry = V.batch_entry(dana, batch_id)
+        current_statuses = {
+            claim["animal_name"]: V.db_claim(claim["id"])["status"]
+            for claim in (submitted, approved, paid, rejected, cancelled, draft)
+        }
+        assert entry["quota_cents"] == 20000
+>       assert entry["used_cents"] == expected_used, (
+            f"used_cents {entry['used_cents']} != {expected_used}; statuses={current_statuses}"
+        )
+E       AssertionError: used_cents 2700 != 2701; statuses={'Usage Submitted': 'submitted', 'Usage Approved': 'approved', 'Usage Paid': 'paid', 'Usage Rejected': 'rejected', 'Usage Cancelled': 'cancelled', 'Usage Draft': 'draft'}
+E       assert 2700 == 2701
+
+verifier/tests/test_money_ledger.py:265: AssertionError
+=============================== warnings summary ===============================
+verifier/tests/test_query_bounds.py::test_claims_list_paginates_and_uses_bounded_sql
+verifier/tests/test_query_bounds.py::test_batches_list_uses_bounded_sql_and_consistent_totals
+  /usr/local/lib/python3.12/site-packages/django/core/handlers/base.py:61: UserWarning: No directory at: /tmp/mendpaw-static/
+    mw_instance = middleware(adapted_handler)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED verifier/tests/test_money_ledger.py::test_round_half_up_samples_api_and_db[1.005x1]
+FAILED verifier/tests/test_money_ledger.py::test_round_half_up_samples_api_and_db[2.675x1]
+FAILED verifier/tests/test_money_ledger.py::test_submit_writes_exactly_one_negative_reserve
+FAILED verifier/tests/test_money_ledger.py::test_reject_writes_one_positive_release_and_balances_batch
+FAILED verifier/tests/test_money_ledger.py::test_approved_and_paid_do_not_release_reserve
+FAILED verifier/tests/test_money_ledger.py::test_batch_usage_counts_only_occupied_statuses_and_matches_db
+6 failed, 39 passed, 2 warnings in 48.19s
+
+exit_code: 1
+

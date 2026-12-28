@@ -1,0 +1,24 @@
+diff --git a/claims/services.py b/claims/services.py
+index b7a3eb9..7214d92 100644
+--- a/claims/services.py
++++ b/claims/services.py
+@@ -146,9 +146,7 @@ def review_claim(claim, decision, note, expected_version=None, profile=None):
+         base = Claim.objects.only("id", "batch_id").get(pk=claim.pk)
+         batch = Batch.objects.select_for_update().get(pk=base.batch_id)
+         claim = Claim.objects.select_for_update().select_related("batch", "clinic").get(pk=claim.pk)
+-        if expected_version != claim.version:
+-            raise ClaimFailure("version_conflict", 409, current=claim)
+-        if claim.status != "submitted" or decision not in ("approved", "rejected"):
++        if decision not in ("approved", "rejected"):
+             raise ClaimFailure("invalid_transition", 409, current=claim)
+         claim.status = decision
+         claim.review_note = note
+@@ -171,8 +169,6 @@ def pay_claim(claim, expected_version=None, profile=None):
+     _validate_expected_version(expected_version)
+     with transaction.atomic():
+         claim = Claim.objects.select_for_update().select_related("batch", "clinic").get(pk=claim.pk)
+-        if expected_version != claim.version:
+-            raise ClaimFailure("version_conflict", 409, current=claim)
+         if claim.status != "approved":
+             raise ClaimFailure("invalid_transition", 409, current=claim)
+         claim.status = "paid"

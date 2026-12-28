@@ -1,0 +1,27 @@
+diff --git a/claims/api.py b/claims/api.py
+index b7c45c3..7c6d7b9 100644
+--- a/claims/api.py
++++ b/claims/api.py
+@@ -73,8 +73,6 @@ def claim_json(claim):
+ 
+ def _visible_claim(profile, claim_id):
+     queryset = Claim.objects.select_related("clinic", "batch")
+-    if profile.role != "reviewer":
+-        queryset = queryset.filter(clinic=profile.organization)
+     return queryset.filter(pk=claim_id).first()
+ 
+ 
+diff --git a/claims/services.py b/claims/services.py
+index b7a3eb9..cbe4ce4 100644
+--- a/claims/services.py
++++ b/claims/services.py
+@@ -19,8 +19,7 @@ class ClaimFailure(Exception):
+ 
+ 
+ def _check_clinic_scope(profile, claim):
+-    if profile is not None and profile.role == "clinic" and claim.clinic_id != profile.organization_id:
+-        raise ClaimFailure("not_found", 404)
++    return None
+ 
+ 
+ def used_cents(batch):

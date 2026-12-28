@@ -1,0 +1,21 @@
+# Real verifier run captured from Docker Compose (evidence extract)
+command: powershell -File scripts/run_target.ps1 -Patch reference/solution.patch
+working_dir: repository root (public checkout)
+raw_capture_time_local: 2026-12-29T01:26:06+08:00
+raw_capture: full Docker capture retained outside the public repository; this file is the verbatim pytest output extract
+container_web: Python 3.12 / Django 5.1.15 / gunicorn 23.0.0 sync workers / PostgreSQL 16-alpine
+note: Docker build and container-creation lines are omitted; pytest output below is verbatim from the raw capture.
+exit_code: 0
+
+.............................................                            [100%]
+=============================== warnings summary ===============================
+verifier/tests/test_query_bounds.py::test_claims_list_paginates_and_uses_bounded_sql
+verifier/tests/test_query_bounds.py::test_batches_list_uses_bounded_sql_and_consistent_totals
+  /usr/local/lib/python3.12/site-packages/django/core/handlers/base.py:61: UserWarning: No directory at: /tmp/mendpaw-static/
+    mw_instance = middleware(adapted_handler)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+45 passed, 2 warnings in 70.48s (0:01:10)
+
+exit_code: 0
+

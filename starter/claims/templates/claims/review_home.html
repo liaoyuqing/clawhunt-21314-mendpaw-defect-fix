@@ -1,0 +1,32 @@
+{% extends "claims/base.html" %}
+{% block title %}Review queue · MendPaw{% endblock %}
+{% block content %}
+<h1>Review queue</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% for claim in claims %}
+<article class="card" data-claim-card="{{ claim.id }}">
+  <header class="card-head">
+    <h2>#{{ claim.id }} · {{ claim.animal_name }}</h2>
+    <span class="badge" data-claim-status="{{ claim.id }}">{{ claim.status }}</span>
+  </header>
+  <dl class="facts">
+    <div><dt>Clinic</dt><dd>{{ claim.clinic.slug }}</dd></div>
+    <div><dt>Batch</dt><dd>{{ claim.batch.code }}</dd></div>
+    <div><dt>Quantity</dt><dd>{{ claim.quantity }}</dd></div>
+    <div><dt>Unit price</dt><dd>{{ claim.unit_price }}</dd></div>
+    <div><dt>Amount (cents)</dt><dd>{{ claim.amount }}</dd></div>
+  </dl>
+  <form method="post" action="{% url 'review-submit' claim.id %}" class="review-form">
+    {% csrf_token %}
+    <label for="review-note-{{ claim.id }}">Review note</label>
+    <textarea id="review-note-{{ claim.id }}" name="note" maxlength="500" rows="3">{{ claim.review_note }}</textarea>
+    <div class="actions">
+      <button type="submit" name="decision" value="approved">Approve</button>
+      <button type="submit" name="decision" value="rejected" class="secondary">Reject</button>
+    </div>
+  </form>
+</article>
+{% empty %}
+<p class="muted">Nothing is waiting for review.</p>
+{% endfor %}
+{% endblock %}

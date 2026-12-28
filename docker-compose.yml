@@ -1,0 +1,60 @@
+name: mendpaw-demo
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: mendpaw
+      POSTGRES_USER: mendpaw
+      POSTGRES_HOST_AUTH_METHOD: trust
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mendpaw -d mendpaw"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  web:
+    build: .
+    image: mendpaw-demo:local
+    command: ["bash", "/repo/scripts/entrypoint.sh"]
+    environment:
+      DB_NAME: mendpaw
+      DB_USER: mendpaw
+      DB_HOST: db
+      DB_PORT: "5432"
+      DJANGO_DEBUG: "0"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ${TARGET_DIR:-./starter}:/app:ro
+    ports:
+      - "${WEB_PORT:-39114}:8000"
+
+  verifier:
+    image: mendpaw-demo:local
+    profiles: ["test"]
+    environment:
+      DB_NAME: mendpaw
+      DB_USER: mendpaw
+      DB_HOST: db
+      DB_PORT: "5432"
+      BASE_URL: "http://web:8000"
+      PYTHONPATH: "/app"
+      DJANGO_SETTINGS_MODULE: "mendpaw.settings"
+      PYTHONDONTWRITEBYTECODE: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+      web:
+        condition: service_started
+    volumes:
+      - .:/repo:ro
+      - ${TARGET_DIR:-./starter}:/app:ro
+    working_dir: /repo
+    command: ["bash", "/repo/scripts/run_verifier.sh"]
+
+volumes:
+  pgdata:

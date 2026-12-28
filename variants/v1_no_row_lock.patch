@@ -1,0 +1,46 @@
+diff --git a/claims/services.py b/claims/services.py
+index b7a3eb9..cf18fab 100644
+--- a/claims/services.py
++++ b/claims/services.py
+@@ -84,8 +84,8 @@ def create_claim(profile, data):
+ def submit_claim(claim, profile=None):
+     _check_clinic_scope(profile, claim)
+     with transaction.atomic():
+-        batch = Batch.objects.select_for_update().get(pk=claim.batch_id)
+-        claim = Claim.objects.select_for_update().select_related("batch", "clinic").get(pk=claim.pk)
++        batch = Batch.objects.get(pk=claim.batch_id)
++        claim = Claim.objects.select_related("batch", "clinic").get(pk=claim.pk)
+         _check_clinic_scope(profile, claim)
+         if claim.status != "draft":
+             raise ClaimFailure("invalid_transition", 409, current=claim)
+@@ -108,8 +108,8 @@ def cancel_claim(claim, profile=None):
+     _check_clinic_scope(profile, claim)
+     with transaction.atomic():
+         base = Claim.objects.only("id", "batch_id", "clinic_id").get(pk=claim.pk)
+-        batch = Batch.objects.select_for_update().get(pk=base.batch_id)
+-        claim = Claim.objects.select_for_update().select_related("batch", "clinic").get(pk=claim.pk)
++        batch = Batch.objects.get(pk=base.batch_id)
++        claim = Claim.objects.select_related("batch", "clinic").get(pk=claim.pk)
+         _check_clinic_scope(profile, claim)
+         if claim.status == "cancelled":
+             return claim
+@@ -144,8 +144,8 @@ def review_claim(claim, decision, note, expected_version=None, profile=None):
+         raise ClaimFailure("invalid_request", 400, detail="note must be a string of at most 500 characters")
+     with transaction.atomic():
+         base = Claim.objects.only("id", "batch_id").get(pk=claim.pk)
+-        batch = Batch.objects.select_for_update().get(pk=base.batch_id)
+-        claim = Claim.objects.select_for_update().select_related("batch", "clinic").get(pk=claim.pk)
++        batch = Batch.objects.get(pk=base.batch_id)
++        claim = Claim.objects.select_related("batch", "clinic").get(pk=claim.pk)
+         if expected_version != claim.version:
+             raise ClaimFailure("version_conflict", 409, current=claim)
+         if claim.status != "submitted" or decision not in ("approved", "rejected"):
+@@ -170,7 +170,7 @@ def pay_claim(claim, expected_version=None, profile=None):
+         raise ClaimFailure("forbidden", 403)
+     _validate_expected_version(expected_version)
+     with transaction.atomic():
+-        claim = Claim.objects.select_for_update().select_related("batch", "clinic").get(pk=claim.pk)
++        claim = Claim.objects.select_related("batch", "clinic").get(pk=claim.pk)
+         if expected_version != claim.version:
+             raise ClaimFailure("version_conflict", 409, current=claim)
+         if claim.status != "approved":

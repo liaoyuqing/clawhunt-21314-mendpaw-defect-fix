@@ -1,0 +1,18 @@
+{% extends "claims/base.html" %}
+{% block title %}Sign in · MendPaw{% endblock %}
+{% block content %}
+<section class="narrow">
+  <h1>Sign in</h1>
+  <p class="muted">Local teaching demo. Synthetic accounts only.</p>
+  <form method="post" class="panel">
+    {% csrf_token %}
+    {% if form.errors %}<p class="error">The account or demo sign-in code was not accepted.</p>{% endif %}
+    <label for="id_username">Username</label>
+    <input id="id_username" name="username" type="text" autocomplete="username" required>
+    <label for="id_password">Demo sign-in code</label>
+    <input id="id_password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Sign in</button>
+  </form>
+  <p class="muted">Seeded users: dana (clinic), rowan (clinic), mara (reviewer).</p>
+</section>
+{% endblock %}
