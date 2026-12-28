@@ -26,6 +26,7 @@ MendPaw 是一个**原创、虚构**的社区动物福利绝育补助核销系�
 - 实测环境：Docker 29.10.1、Docker Compose v5.8.1；容器内 Python 3.12.16、Django 5.1.15、psycopg 3.3.11、gunicorn 23.0.0、whitenoise 6.8.2、pytest 8.3.4、requests 2.32.3、playwright 1.49.1；数据库 PostgreSQL 16。
 - Web 入口为 gunicorn 多 worker 同步模式（`--workers 4 --keep-alive 30 --backlog 2048 --timeout 120`，可用环境变量 `WEB_WORKERS` / `WEB_BIND` 覆盖），数据库为真实 PostgreSQL，不使用 SQLite 或内存替代。
 - 首次构建需要从公开镜像仓库、PyPI 与 Playwright 下载资源；构建完成后启动与验收不需要外网业务接口。
+- 仓库根目录的 `.gitattributes` 统一要求文本文件以 LF 检出，确保在 Windows 上 clone 后的容器脚本、补丁与配置仍可直接用于 Linux 容器。
 
 ## 快速启动与演示
 
